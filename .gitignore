@@ -1,0 +1,73 @@
+# private data, runs and local-only tools
+controls/
+runs/
+data/
+private/
+
+# adapters and model weights
+adapters/
+checkpoints/
+mlx/
+peft/
+merged/
+*.safetensors
+*.gguf
+*.bin
+*.pt
+*.pth
+*.npz
+*.onnx
+*.ckpt
+
+# generated drafts, posts, scores and reports written outside the ignored directories
+drafts*.jsonl
+posts*.jsonl
+scores*.json
+scores*.jsonl
+reports/
+*report*.json
+*report*.md
+!README.md
+
+# per-run metrics, resolved configs, tabular exports, databases and logs
+metrics.jsonl
+metrics.json
+resolved_config.toml
+*.parquet
+*.csv
+*.db
+*.sqlite
+*.sqlite3
+*.log
+logs/
+
+# secrets and environment
+.env*
+.modal.toml
+*.pem
+*.key
+*.token
+*token*.json
+token
+token.*
+*_token
+*_token.*
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
+*secret*
+
+# Python, uv, caches and OS files
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.ty_cache/
+.cache/
+*.egg-info/
+dist/
+build/
+.DS_Store

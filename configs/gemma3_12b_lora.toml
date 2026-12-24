@@ -1,0 +1,37 @@
+# one file per training run: the single source of the model, data, seed and hyperparameters
+# every section and key is required, and unknown ones are rejected
+# relative paths resolve against the project root (the directory that holds pyproject.toml),
+# not the working directory or this file's directory
+
+[run]
+name = "gemma3-12b-sft"
+seed = 42
+# the adapter, resolved_config.toml and metrics.jsonl are downloaded to <output_dir>/peft
+output_dir = "adapters/gemma3-12b-sft"
+
+[model]
+base_model = "unsloth/gemma-3-12b-pt"
+
+[data]
+train_path = "data/sft_train.jsonl"
+val_path = "data/sft_val.jsonl"
+max_seq_len = 2048
+
+[lora]
+r = 16
+alpha = 32
+dropout = 0.05
+# text-backbone projections only; the vision tower and projector are never adapted
+target_modules = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+[training]
+epochs = 2
+learning_rate = 2e-4
+# per device, for training and evaluation
+batch_size = 1
+grad_accum = 8
+# fraction of total optimizer steps
+warmup_ratio = 0.05
+weight_decay = 0.01
+lr_scheduler_type = "cosine"
+logging_steps = 1
