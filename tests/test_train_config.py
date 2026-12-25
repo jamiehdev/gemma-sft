@@ -4,7 +4,7 @@ import copy
 import math
 import re
 import tomllib
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +20,14 @@ def _raw_config() -> dict[str, Any]:
     return {
         "run": {"name": "unit-run", "seed": 7, "output_dir": "adapters/unit-run"},
         "model": {"base_model": "org/base-model"},
-        "data": {"train_path": "data/train.jsonl", "val_path": "data/val.jsonl", "max_seq_len": 512},
+        "data": {
+            "train_path": "data/train.jsonl",
+            "val_path": "data/val.jsonl",
+            "max_seq_len": 512,
+            "min_words": 150,
+            "max_words": 300,
+            "max_date": "2021-12-31",
+        },
         "lora": {"r": 8, "alpha": 16, "dropout": 0.1, "target_modules": ["q_proj", "down_proj"]},
         "training": {
             "epochs": 3,
@@ -93,6 +100,10 @@ def test_config_paths_have_one_canonical_form_per_location(
         (lambda raw: raw["training"].pop("epochs"), "missing required key(s): training.epochs"),
         (lambda raw: raw["run"].pop("seed"), "missing required key(s): run.seed"),
         (lambda raw: raw["model"].pop("base_model"), "missing required key(s): model.base_model"),
+        (lambda raw: raw["data"].pop("min_words"), "missing required key(s): data.min_words"),
+        (lambda raw: raw["data"].pop("max_words"), "missing required key(s): data.max_words"),
+        (lambda raw: raw["data"].pop("max_date"), "missing required key(s): data.max_date"),
+        (lambda raw: raw["data"].update(min_date="2019-01-01"), "unknown key(s): data.min_date"),
         (lambda raw: raw.update(data="data/train.jsonl"), "[data] must be a table"),
     ],
 )
@@ -122,6 +133,26 @@ def test_config_rejects_unknown_and_missing_sections_and_keys(mutate: Any, named
         ("data", "val_path", ""),
         ("data", "max_seq_len", 0),
         ("data", "max_seq_len", 512.0),
+        ("data", "min_words", 0),
+        ("data", "min_words", True),
+        ("data", "min_words", 150.0),
+        ("data", "min_words", "150"),
+        # above the max_words of 300
+        ("data", "min_words", 301),
+        ("data", "max_words", 0),
+        ("data", "max_words", -300),
+        ("data", "max_words", False),
+        ("data", "max_date", ""),
+        ("data", "max_date", "2021-02-30"),
+        ("data", "max_date", "2021-13-01"),
+        ("data", "max_date", "2021-1-5"),
+        ("data", "max_date", "20211231"),
+        ("data", "max_date", "31-12-2021"),
+        ("data", "max_date", " 2021-12-31"),
+        ("data", "max_date", "2021-12-31T00:00:00"),
+        ("data", "max_date", datetime(2021, 12, 31, tzinfo=UTC)),
+        ("data", "max_date", True),
+        ("data", "max_date", 20211231),
         ("lora", "r", 0),
         ("lora", "r", True),
         ("lora", "r", "8"),
@@ -161,6 +192,59 @@ def test_config_rejects_wrong_types_and_out_of_range_values(section: str, key: s
     with pytest.raises(train_config.ConfigError) as excinfo:
         train_config.validate_train_config(_raw_config_with(section, key, value))
     assert f"{section}.{key}: " in str(excinfo.value)
+
+
+def test_word_limits_may_be_equal_and_are_compared_only_when_each_is_valid() -> None:
+    raw = _raw_config()
+    raw["data"].update(min_words=200, max_words=200)
+    config = train_config.validate_train_config(raw)
+    assert (config.data.min_words, config.data.max_words) == (200, 200)
+
+    raw["data"].update(min_words=201)
+    with pytest.raises(train_config.ConfigError) as excinfo:
+        train_config.validate_train_config(raw)
+    assert "data.min_words: must be <= data.max_words, got 201 > 200" in str(excinfo.value)
+
+    raw["data"].update(max_words=0)
+    with pytest.raises(train_config.ConfigError) as excinfo:
+        train_config.validate_train_config(raw)
+    assert "data.max_words: must be > 0, got 0" in str(excinfo.value)
+    assert "data.min_words" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize("max_date_line", ['max_date = "2020-02-29"', "max_date = 2020-02-29"])
+def test_max_date_written_as_a_string_or_a_toml_date_is_the_same_config(tmp_path: Path, max_date_line: str) -> None:
+    expected = train_config.validate_train_config(_raw_config_with("data", "max_date", "2020-02-29"))
+    config_path = tmp_path / "run.toml"
+    config_path.write_text(
+        train_config.dumps_toml(expected).replace('max_date = "2020-02-29"', max_date_line), encoding="utf-8"
+    )
+
+    config = train_config.load_train_config(config_path)
+
+    assert config.data.max_date == "2020-02-29"
+    assert config == expected
+    assert config == train_config.validate_train_config(_raw_config_with("data", "max_date", date(2020, 2, 29)))
+
+
+@pytest.mark.parametrize(
+    ("max_date_line", "named"),
+    [
+        ("max_date = 2021-12-31T00:00:00", "data.max_date: must be a YYYY-MM-DD date, got datetime"),
+        ("max_date = 2021-12-31T00:00:00Z", "data.max_date: must be a YYYY-MM-DD date, got datetime"),
+        ("max_date = 2021-02-30", "run.toml is not valid TOML"),
+        ('max_date = "2021-02-30"', "data.max_date: must be a real calendar date, got '2021-02-30'"),
+        ("max_date = true", "data.max_date: must be a YYYY-MM-DD date, got bool True"),
+        ('max_date = ""', "data.max_date: must be a YYYY-MM-DD date, got str ''"),
+    ],
+)
+def test_run_file_with_an_invalid_max_date_is_rejected(tmp_path: Path, max_date_line: str, named: str) -> None:
+    valid_text = train_config.dumps_toml(train_config.validate_train_config(_raw_config()))
+    config_path = tmp_path / "run.toml"
+    config_path.write_text(valid_text.replace('max_date = "2021-12-31"', max_date_line), encoding="utf-8")
+    with pytest.raises(train_config.ConfigError) as excinfo:
+        train_config.load_train_config(config_path)
+    assert named in str(excinfo.value)
 
 
 @pytest.mark.parametrize(
@@ -261,6 +345,9 @@ def test_config_hash_changes_with_any_value_and_not_with_key_order() -> None:
         ("run", "seed", 8),
         ("model", "base_model", "org/other-model"),
         ("data", "val_path", "data/other.jsonl"),
+        ("data", "min_words", 151),
+        ("data", "max_words", 299),
+        ("data", "max_date", "2021-12-30"),
         ("lora", "target_modules", ["q_proj"]),
         ("training", "learning_rate", 2e-5),
         ("training", "lr_scheduler_type", "cosine"),
@@ -268,7 +355,7 @@ def test_config_hash_changes_with_any_value_and_not_with_key_order() -> None:
         changed = train_config.validate_train_config(_raw_config_with(section, key, value))
         changed_hashes.add(train_config.compute_config_hash(changed))
     assert base_hash not in changed_hashes
-    assert len(changed_hashes) == 6
+    assert len(changed_hashes) == 9
 
 
 def test_data_hash_covers_row_content_order_and_split_membership() -> None:
@@ -332,15 +419,212 @@ def test_run_identity_is_derived_from_the_config_and_rows_in_hand() -> None:
 
 
 def test_run_id_names_the_run_its_utc_start_and_its_config() -> None:
-    started_at = datetime(2026, 3, 4, 5, 6, 7, tzinfo=UTC)
+    # 07:06:07.000089 at UTC+2
+    started_at = datetime(2026, 3, 4, 7, 6, 7, 89, tzinfo=timezone(timedelta(hours=2)))
     run_id = train_config.make_run_id("unit-run", "abcdef0123456789", started_at)
-    assert re.fullmatch(r"unit-run-20260304T050607Z-abcdef01-[0-9a-f]{8}", run_id) is not None
+    assert re.fullmatch(r"unit-run-20260304T050607000089Z-abcdef01-[0-9a-f]{8}", run_id) is not None
     # one plain directory name, so it can key the run's storage
     assert sft_utils.validate_run_name(run_id) == run_id
+    assert train_config.is_run_id(run_id, "unit-run")
+    # a run id belongs to one run name, and "." in a run name is no wildcard
+    assert not train_config.is_run_id(run_id, "unit")
+    assert not train_config.is_run_id(run_id, "unit.run")
 
 
-def test_launches_of_one_config_in_the_same_second_get_distinct_run_ids() -> None:
-    started_at = datetime(2026, 3, 4, 5, 6, 7, tzinfo=UTC)
+def test_run_ids_of_one_run_name_sort_by_launch_time_to_the_microsecond() -> None:
+    first_launch = datetime(2026, 3, 4, 5, 6, 7, 999_999, tzinfo=UTC)
+    # two launches are read off clocks in other zones: the order is that of the instants, not of the readings
+    launches = [
+        first_launch.astimezone(timezone(timedelta(hours=9))),
+        first_launch + timedelta(microseconds=1),
+        (first_launch + timedelta(microseconds=2)).astimezone(timezone(timedelta(hours=-8))),
+        first_launch + timedelta(seconds=1),
+        first_launch + timedelta(days=300),
+    ]
+    # each later launch has a config hash that sorts before the earlier one's
+    config_hashes = ["ffffffff", "dddddddd", "bbbbbbbb", "99999999", "00000000"]
+
+    run_ids = [
+        train_config.make_run_id("unit-run", config_hash, started_at)
+        for config_hash, started_at in zip(config_hashes, launches, strict=True)
+    ]
+
+    assert sorted(run_ids) == run_ids
+    assert len(set(run_ids)) == len(run_ids)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "unit-run",
+        # to the second only: it would sort after every launch of that second
+        "unit-run-20260304T050607Z-abcdef01-0a1b2c3d",
+        "unit-run-20260304T050607000089-abcdef01-0a1b2c3d",
+        "unit-run-20260304T050607000089Z-abcdef01",
+        "unit-run-20260304T050607000089Z-ABCDEF01-0a1b2c3d",
+        "unit-run-20260304T050607000089Z-abcdef01-0a1b2c3d\n",
+        "unit-run-20260304T05060700008\u0669Z-abcdef01-0a1b2c3d",
+        "unit-run-20260304T050607000089Z-abcdef01-0a1b2c3d/adapter",
+        "../unit-run-20260304T050607000089Z-abcdef01-0a1b2c3d",
+        "other-run-20260304T050607000089Z-abcdef01-0a1b2c3d",
+        None,
+        20260304,
+    ],
+)
+def test_only_the_shape_make_run_id_mints_is_a_run_id(value: Any) -> None:
+    assert not train_config.is_run_id(value, "unit-run")
+
+
+def test_run_id_with_its_start_to_the_second_is_read_and_is_not_one_a_run_gets() -> None:
+    to_the_second = "unit-run-20260304T120000Z-abcdef01-0a1b2c3d"
+    assert train_config.is_second_resolution_run_id(to_the_second, "unit-run")
+    assert not train_config.is_run_id(to_the_second, "unit-run")
+
+    minted = train_config.make_run_id("unit-run", "abcdef0123456789", datetime(2026, 3, 4, 12, tzinfo=UTC))
+    assert train_config.is_run_id(minted, "unit-run")
+    assert not train_config.is_second_resolution_run_id(minted, "unit-run")
+
+
+def test_launch_order_counts_a_start_to_the_second_as_the_first_microsecond_of_that_second() -> None:
+    in_launch_order = [
+        "unit-run-20260304T115959999999Z-ffffffff-ffffffff",
+        "unit-run-20260304T120000Z-99999999-99999999",
+        "unit-run-20260304T120000000001Z-00000000-00000000",
+        "unit-run-20260304T120000999999Z-00000000-00000000",
+        "unit-run-20260304T120001Z-00000000-00000000",
+        "unit-run-20260304T120001000001Z-00000000-00000000",
+    ]
+
+    def launch_order(run_id: str) -> tuple[str, str, str]:
+        order = train_config.run_id_launch_order(run_id, "unit-run")
+        assert order is not None
+        return order
+
+    # as text, a start to the second sorts after every later microsecond of its own second
+    in_text_order = sorted(in_launch_order)
+    assert in_text_order != in_launch_order
+    assert sorted(in_text_order, key=launch_order) == in_launch_order
+    assert len({launch_order(run_id) for run_id in in_launch_order}) == len(in_launch_order)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "unit-run",
+        # to the minute, and to the millisecond
+        "unit-run-20260304T0506Z-abcdef01-0a1b2c3d",
+        "unit-run-20260304T050607000Z-abcdef01-0a1b2c3d",
+        "unit-run-20260304T050607-abcdef01-0a1b2c3d",
+        "unit-run-20260304T050607Z-abcdef01",
+        "unit-run-20260304T050607Z-ABCDEF01-0a1b2c3d",
+        "unit-run-20260304T050607Z-abcdef01-0a1b2c3d\n",
+        "unit-run-20260304T05060\u0667Z-abcdef01-0a1b2c3d",
+        "unit-run-20260304T050607Z-abcdef01-0a1b2c3d/adapter",
+        "../unit-run-20260304T050607Z-abcdef01-0a1b2c3d",
+        "other-run-20260304T050607Z-abcdef01-0a1b2c3d",
+        None,
+        20260304,
+    ],
+)
+def test_what_is_not_a_run_id_of_the_run_name_has_no_launch_order(value: Any) -> None:
+    assert train_config.run_id_launch_order(value, "unit-run") is None
+    assert not train_config.is_second_resolution_run_id(value, "unit-run")
+
+
+def _identity(run_id: str) -> train_config.RunIdentity:
+    return train_config.RunIdentity(
+        run_id=run_id, run_name="unit-run", config_hash="c" * 64, data_hash="d" * 64, seed=7
+    )
+
+
+def _raw_config_without_post_limits() -> dict[str, Any]:
+    raw = _raw_config()
+    for key in train_config.EARLIER_DATA_LIMITS:
+        del raw["data"][key]
+    return raw
+
+
+def test_earlier_resolved_config_has_no_post_limits_and_no_config_that_trains_may_lack_them() -> None:
+    saved_config = _raw_config_without_post_limits()
+    identity = _identity("unit-run-20260304T050607Z-abcdef01-0a1b2c3d")
+
+    rendered = train_config.render_earlier_resolved_config(saved_config, identity)
+
+    assert tomllib.loads(rendered) == saved_config
+    # but for the limits, it is the file a run saves now
+    with_limits = copy.deepcopy(saved_config)
+    with_limits["data"].update(train_config.EARLIER_DATA_LIMITS)
+    saved_now = train_config.render_resolved_config(train_config.validate_train_config(with_limits), identity)
+    limit_lines = [f"{key} = " for key in train_config.EARLIER_DATA_LIMITS]
+    assert rendered.splitlines() == [line for line in saved_now.splitlines() if not line.startswith(tuple(limit_lines))]
+    # reading the saved config left it as it was, and the loader of a config that trains still refuses it
+    assert saved_config == _raw_config_without_post_limits()
+    with pytest.raises(train_config.ConfigError, match="min_words"):
+        train_config.validate_train_config(saved_config)
+
+
+def test_earlier_resolved_config_keeps_the_post_limits_a_saved_config_has() -> None:
+    identity = _identity("unit-run-20260304T050607Z-abcdef01-0a1b2c3d")
+    config = train_config.validate_train_config(_raw_config())
+
+    rendered = train_config.render_earlier_resolved_config(_raw_config(), identity)
+
+    assert rendered == train_config.render_resolved_config(config, identity)
+
+
+def _without_data_table(raw: dict[str, Any]) -> None:
+    del raw["data"]
+
+
+def _with_data_that_is_no_table(raw: dict[str, Any]) -> None:
+    raw["data"] = "data/train.jsonl"
+
+
+def _with_unknown_data_key(raw: dict[str, Any]) -> None:
+    raw["data"]["max_posts"] = 10
+
+
+def _with_invalid_sequence_length(raw: dict[str, Any]) -> None:
+    raw["data"]["max_seq_len"] = 0
+
+
+def _with_more_words_than_the_earlier_maximum(raw: dict[str, Any]) -> None:
+    raw["data"]["min_words"] = train_config.EARLIER_DATA_LIMITS["max_words"] + 1
+
+
+def _with_invalid_cutoff_date(raw: dict[str, Any]) -> None:
+    raw["data"]["max_date"] = "2021-13-01"
+
+
+def _without_base_model(raw: dict[str, Any]) -> None:
+    del raw["model"]["base_model"]
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        _without_data_table,
+        _with_data_that_is_no_table,
+        _with_unknown_data_key,
+        _with_invalid_sequence_length,
+        _with_more_words_than_the_earlier_maximum,
+        _with_invalid_cutoff_date,
+        _without_base_model,
+    ],
+)
+def test_earlier_resolved_config_refuses_a_saved_config_that_is_invalid_in_any_other_way(mutate: Any) -> None:
+    saved_config = _raw_config_without_post_limits()
+    mutate(saved_config)
+    with pytest.raises(train_config.ConfigError):
+        train_config.render_earlier_resolved_config(
+            saved_config, _identity("unit-run-20260304T050607Z-abcdef01-0a1b2c3d")
+        )
+
+
+def test_launches_of_one_config_in_the_same_microsecond_get_distinct_run_ids() -> None:
+    started_at = datetime(2026, 3, 4, 5, 6, 7, 89, tzinfo=UTC)
     run_ids = {train_config.make_run_id("unit-run", "abcdef0123456789", started_at) for _ in range(64)}
     assert len(run_ids) == 64
 

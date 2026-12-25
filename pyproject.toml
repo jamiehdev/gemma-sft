@@ -1,19 +1,21 @@
 [project]
 name = "gemma-sft"
 version = "0.1.0"
-description = "Supervised fine-tuning of Gemma with LoRA on Modal and local MLX inference"
+description = "Supervised fine-tuning of Gemma with LoRA, optional Modal runner and local MLX inference"
 license = "MIT"
 requires-python = ">=3.12"
 dependencies = []
 
 [project.optional-dependencies]
 mlx = ["mlx-lm"]
-# the local entrypoint builds TrainingArguments before dispatch, on the same Transformers pin as the train group
+# optional, and not needed to train directly: the Modal runner's local entrypoint builds TrainingArguments
+# before dispatch, on the same Transformers pin as the train group
 modal = ["modal>=1.0", "transformers==5.27.1"]
 
 [dependency-groups]
 dev = ["pytest>=8.0", "duckdb>=1.0", "ruff>=0.8", "ty>=0.0.1"]
-# the Modal GPU image installs exactly this group from uv.lock (modal.Image.uv_sync); never synced locally
+# direct GPU training and generation (`uv sync --group train`); the Modal GPU image installs exactly this
+# group from uv.lock (modal.Image.uv_sync)
 train = [
     "torch>=2.5",
     "transformers==5.27.1",

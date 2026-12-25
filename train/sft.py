@@ -1,3 +1,5 @@
+"""Completion-only LoRA fine-tuning of Gemma 3: the training code every runner shares, and the direct GPU command."""
+
 from __future__ import annotations
 
 import argparse
@@ -5,17 +7,15 @@ import ctypes
 import errno
 import json
 import os
-import re
 import shutil
+import stat
 import sys
 import tempfile
-import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any
-
-import modal
 
 try:
     from train import adapter_lock, run_metrics, sft_utils, train_config
@@ -25,9 +25,6 @@ except ImportError:
     import sft_utils
     import train_config
 
-APP_NAME = "gemma3-12b-pt-sft"
-VOLUME_NAME = "gemma3-12b-sft-vol"
-VOLUME_MOUNT_PATH = "/vol"
 ADAPTER_ARTIFACT_FILES = (
     "adapter_model.safetensors",
     "adapter_config.json",
@@ -35,150 +32,17 @@ ADAPTER_ARTIFACT_FILES = (
     train_config.RESOLVED_CONFIG_FILENAME,
     run_metrics.METRICS_FILENAME,
 )
-SUPPORTED_GPUS = ("A100-80GB", "H100")
-DEFAULT_GPU = SUPPORTED_GPUS[0]
-# volume layout, relative to the mount:
-# - runs/<run_name>/<run_id>/{checkpoints,adapter}: written by that one execution and never again
-# - adapters/<run_name>/LATEST: one line naming the adapter directory inference loads for the run name
-RUNS_DIR = "runs"
-ADAPTERS_DIR = "adapters"
-EXECUTION_ADAPTER_SUBDIR = "adapter"
-LATEST_POINTER_FILENAME = "LATEST"
-# one directory name on the volume: no separator, no "." or "..", no hidden name
-_PATH_SEGMENT = r"[A-Za-z0-9][A-Za-z0-9._-]*"
+# a direct run's layout, relative to the config's output_dir:
+# - runs/<run_id>/{checkpoints,adapter}: written by that one run and never again
+# - peft: the adapter of the last finished run, replaced in one step
+LOCAL_RUNS_SUBDIR = "runs"
+LOCAL_ADAPTER_SUBDIR = "peft"
+RUN_CHECKPOINTS_SUBDIR = "checkpoints"
+RUN_ADAPTER_SUBDIR = "adapter"
 # from <sys/stdio.h> on macOS and <linux/fs.h>, <fcntl.h> on Linux
 _DARWIN_RENAME_SWAP = 0x00000002
 _LINUX_RENAME_EXCHANGE = 1 << 1
 _LINUX_AT_FDCWD = -100
-
-# the GPU image installs exactly what uv.lock resolves for the `train` dependency group, so it runs
-# the Transformers release that the local --dry-run TrainingArguments check ran against
-# - the project directory is absolute: uv_sync reads pyproject.toml and uv.lock from there at build
-#   time, and a relative path would resolve against the caller's working directory
-# - uv sync installs default groups (`dev`) besides the named one; --no-default-groups keeps the
-#   test and lint tools out of the image
-image = (
-    modal.Image.debian_slim(python_version="3.12")
-    .uv_sync(
-        str(train_config.PROJECT_ROOT),
-        groups=["train"],
-        frozen=True,
-        extra_options="--no-default-groups",
-    )
-    .add_local_python_source("train")
-)
-
-app = modal.App(APP_NAME)
-volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
-
-
-def execution_dir(run_name: str, run_id: str) -> str:
-    """Volume-relative directory that one execution alone writes: runs/<run_name>/<run_id>."""
-    sft_utils.validate_run_name(run_name)
-    if not isinstance(run_id, str) or re.fullmatch(_PATH_SEGMENT, run_id) is None:
-        raise ValueError(
-            f"run id must be letters, digits, '.', '_' or '-' and start with a letter or digit, got {run_id!r}"
-        )
-    return f"{RUNS_DIR}/{run_name}/{run_id}"
-
-
-def execution_adapter_dir(run_name: str, run_id: str) -> str:
-    """Volume-relative directory of the adapter one execution saved."""
-    return f"{execution_dir(run_name, run_id)}/{EXECUTION_ADAPTER_SUBDIR}"
-
-
-def is_execution_adapter_dir(remote_dir: str, run_name: str) -> bool:
-    """Whether remote_dir is runs/<run_name>/<run_id>/adapter, the only shape a LATEST pointer holds."""
-    pattern = rf"{RUNS_DIR}/{re.escape(run_name)}/{_PATH_SEGMENT}/{EXECUTION_ADAPTER_SUBDIR}"
-    return re.fullmatch(pattern, remote_dir) is not None
-
-
-def latest_pointer_path(run_name: str) -> str:
-    """Volume-relative file that names the adapter directory inference loads for a run name."""
-    return f"{ADAPTERS_DIR}/{run_name}/{LATEST_POINTER_FILENAME}"
-
-
-def create_execution_dir(mount_path: Path, run_name: str, run_id: str) -> Path:
-    """Create the directory of one execution, refusing a run id that already has one."""
-    run_dir = mount_path / execution_dir(run_name, run_id)
-    try:
-        run_dir.mkdir(parents=True)
-    except FileExistsError as exc:
-        raise FileExistsError(
-            f"{run_dir} already exists: run id {run_id!r} names an earlier execution, and its files are never rewritten"
-        ) from exc
-    return run_dir
-
-
-def _holds(record: Any, expected: Mapping[str, Any]) -> bool:
-    return isinstance(record, dict) and all(record.get(key) == value for key, value in expected.items())
-
-
-def recover_completed_execution(
-    mount_path: Path, config: train_config.TrainConfig, identity: train_config.RunIdentity
-) -> dict[str, Any] | None:
-    """The summary this execution saved when it finished, or None unless its files prove that it did.
-
-    Modal delivers an input again, run id included, when a worker is lost before the result
-    reaches the caller; by then the first delivery may have saved and published its adapter. All
-    five adapter files must be there, and the resolved config, every metrics row up to the summary
-    row and the summary itself must carry this run id, config hash and data hash. Nothing is
-    written: the execution's files stay as saved, and so does LATEST, which may name a later run.
-    """
-    remote_adapter_dir = execution_adapter_dir(identity.run_name, identity.run_id)
-    adapter_dir = mount_path / remote_adapter_dir
-    for filename in ADAPTER_ARTIFACT_FILES:
-        path = adapter_dir / filename
-        if not path.is_file() or path.stat().st_size == 0:
-            return None
-    try:
-        resolved_config = (adapter_dir / train_config.RESOLVED_CONFIG_FILENAME).read_text(encoding="utf-8")
-        metrics_text = (adapter_dir / run_metrics.METRICS_FILENAME).read_text(encoding="utf-8")
-        metric_rows = [json.loads(line) for line in metrics_text.splitlines()]
-        summary = json.loads((adapter_dir / "metrics.json").read_text(encoding="utf-8"))
-    except ValueError:
-        # not UTF-8, or not JSON
-        return None
-    provenance = asdict(identity)
-    expected_summary = {
-        **provenance,
-        "adapter_dir": str(adapter_dir),
-        "remote_adapter_dir": remote_adapter_dir,
-        "config": train_config.config_to_dict(config),
-    }
-    # metric_rows has a last row: the file is not empty, and a blank line is not JSON
-    finished_by_this_run = (
-        resolved_config == train_config.render_resolved_config(config, identity)
-        and all(_holds(row, provenance) for row in metric_rows)
-        and _holds(metric_rows[-1], {"event": run_metrics.SUMMARY_EVENT})
-        and _holds(summary, expected_summary)
-    )
-    return summary if finished_by_this_run else None
-
-
-def publish_adapter(vol: Any, mount_path: Path, run_name: str, run_id: str) -> str:
-    """Commit a finished execution, then point its run name at the adapter; returns the adapter directory.
-
-    The pointer moves only after the adapter is committed, and in one rename, so LATEST always
-    names a complete adapter and publishing never writes inside an execution directory.
-    """
-    remote_adapter_dir = execution_adapter_dir(run_name, run_id)
-    adapter_dir = mount_path / remote_adapter_dir
-    missing = [filename for filename in ADAPTER_ARTIFACT_FILES if not (adapter_dir / filename).is_file()]
-    if missing:
-        raise FileNotFoundError(f"{adapter_dir} is not a complete adapter, missing: {', '.join(missing)}")
-    vol.commit()
-
-    pointer_path = mount_path / latest_pointer_path(run_name)
-    pointer_path.parent.mkdir(parents=True, exist_ok=True)
-    staged_pointer_path = pointer_path.with_name(f".{LATEST_POINTER_FILENAME}.{uuid.uuid4().hex}")
-    try:
-        staged_pointer_path.write_text(f"{remote_adapter_dir}\n", encoding="utf-8")
-        os.replace(staged_pointer_path, pointer_path)
-    finally:
-        staged_pointer_path.unlink(missing_ok=True)
-    vol.commit()
-    return remote_adapter_dir
 
 
 def gemma3_text_lora_regex(target_modules: Sequence[str]) -> str:
@@ -219,13 +83,15 @@ def _collate_completion_only(
     }
 
 
-def build_training_arguments(config: train_config.TrainConfig, output_dir: str) -> Any:
+def build_training_arguments(config: train_config.TrainConfig, output_dir: str, *, use_cpu: bool = False) -> Any:
+    """The TrainingArguments of a run: bf16 on a GPU, and float32 on the CPU only when `use_cpu` asks for it."""
     from transformers import TrainingArguments
 
     training = config.training
     return TrainingArguments(
         output_dir=output_dir,
-        bf16=True,
+        bf16=not use_cpu,
+        use_cpu=use_cpu,
         learning_rate=training.learning_rate,
         lr_scheduler_type=training.lr_scheduler_type,
         # fraction of total steps; Transformers 5 takes it as a fractional warmup_steps
@@ -260,11 +126,17 @@ def build_dataset_examples(
     val_rows: list[dict[str, Any]],
     encode_fn: Callable[[str], list[int]],
     *,
+    data: train_config.DataConfig,
     eos_token_id: int,
     bos_token_id: int | None,
-    max_seq_len: int,
 ) -> tuple[list[dict[str, list[int]]], list[dict[str, list[int]]]]:
-    validation_errors = sft_utils.validate_dataset(train_rows, val_rows)
+    validation_errors = sft_utils.validate_dataset(
+        train_rows,
+        val_rows,
+        max_date=date.fromisoformat(data.max_date),
+        min_words=data.min_words,
+        max_words=data.max_words,
+    )
     if validation_errors:
         raise ValueError("Dataset validation failed:\n" + "\n".join(validation_errors))
     train_examples, val_examples = (
@@ -274,32 +146,53 @@ def build_dataset_examples(
             split_name=split_name,
             eos_token_id=eos_token_id,
             bos_token_id=bos_token_id,
-            max_seq_len=max_seq_len,
+            max_seq_len=data.max_seq_len,
         )
         for split_name, rows in (("train", train_rows), ("val", val_rows))
     )
     return train_examples, val_examples
 
 
-def _run_training(
+@dataclass(frozen=True)
+class RunInputs:
+    """What one training run is made of: the validated config, its identity and the rows of both splits."""
+
+    config: train_config.TrainConfig
+    identity: train_config.RunIdentity
+    train_rows: list[dict[str, Any]]
+    val_rows: list[dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class CpuModel:
+    """A small model and its tokenizer, trained in float32 on the CPU in place of the base model on a GPU."""
+
+    model: Any
+    tokenizer: Any
+
+
+def run_training(
+    inputs: RunInputs,
     *,
-    train_rows: list[dict[str, Any]],
-    val_rows: list[dict[str, Any]],
-    config_dict: dict[str, Any],
-    run_id: str,
+    checkpoints_dir: Path,
+    adapter_dir: Path,
+    extra_summary: Mapping[str, Any] | None = None,
+    cpu_model: CpuModel | None = None,
 ) -> dict[str, Any]:
-    config = train_config.validate_train_config(config_dict)
-    # the hashes come from the config and rows this function received, not from what the caller reports
-    identity = train_config.identify_run(config, train_rows, val_rows, run_id=run_id)
-    mount_path = Path(VOLUME_MOUNT_PATH)
-    # an input delivered again after its execution finished gets the summary that execution saved
-    completed = recover_completed_execution(mount_path, config, identity)
-    if completed is not None:
-        return completed
-    # checkpoints, live metrics and the adapter all go under this execution's own directory, so
-    # overlapping runs of one run name never share a file; a reused run id fails before the model loads
-    run_dir = create_execution_dir(mount_path, config.run.name, run_id)
-    os.environ["HF_HOME"] = f"{VOLUME_MOUNT_PATH}/hf_cache"
+    """Train one LoRA adapter and save its five files in adapter_dir; returns the summary in metrics.json.
+
+    Checkpoints and the live metrics rows go to checkpoints_dir, which this call creates and
+    which must not exist yet. `extra_summary` adds a runner's own fields to the summary.
+
+    The base model and its tokenizer are downloaded and trained in bf16 on a CUDA GPU, and the
+    call fails before any download when there is none. Tests pass a `cpu_model` instead, which
+    goes through the same steps without a GPU or a download.
+    """
+    config = inputs.config
+    identity = inputs.identity
+    use_cpu = cpu_model is not None
+    if not use_cpu:
+        sft_utils.ensure_cuda_gpu_available()
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
     import torch
@@ -312,7 +205,10 @@ def _run_training(
     )
 
     set_seed(config.run.seed)
-    tokenizer = AutoTokenizer.from_pretrained(config.model.base_model)
+    if cpu_model is None:
+        tokenizer = AutoTokenizer.from_pretrained(config.model.base_model)
+    else:
+        tokenizer = cpu_model.tokenizer
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
 
@@ -320,12 +216,12 @@ def _run_training(
         return tokenizer.encode(text, add_special_tokens=False)
 
     train_examples, val_examples = build_dataset_examples(
-        train_rows,
-        val_rows,
+        inputs.train_rows,
+        inputs.val_rows,
         encode_fn,
+        data=config.data,
         eos_token_id=tokenizer.eos_token_id,
         bos_token_id=tokenizer.bos_token_id,
-        max_seq_len=config.data.max_seq_len,
     )
 
     class _ListDataset(torch.utils.data.Dataset):
@@ -338,12 +234,15 @@ def _run_training(
         def __getitem__(self, index: int) -> dict[str, list[int]]:
             return self._items[index]
 
-    model = Gemma3ForConditionalGeneration.from_pretrained(
-        config.model.base_model,
-        dtype=torch.bfloat16,
-        device_map="auto",
-        attn_implementation="sdpa",
-    )
+    if cpu_model is None:
+        model = Gemma3ForConditionalGeneration.from_pretrained(
+            config.model.base_model,
+            dtype=torch.bfloat16,
+            device_map="auto",
+            attn_implementation="sdpa",
+        )
+    else:
+        model = cpu_model.model
     model.config.use_cache = False
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
@@ -365,12 +264,10 @@ def _run_training(
         raise RuntimeError(f"LoRA unexpectedly attached to vision_tower: {vision_trainable[:3]}")
     model.print_trainable_parameters()
 
-    remote_adapter_dir = execution_adapter_dir(config.run.name, run_id)
-    adapter_dir = mount_path / remote_adapter_dir
-    checkpoints_dir = run_dir / "checkpoints"
-    checkpoints_dir.mkdir()
+    # a run id that already trained here fails now, before any step runs
+    checkpoints_dir.mkdir(parents=True)
 
-    training_args = build_training_arguments(config, str(checkpoints_dir))
+    training_args = build_training_arguments(config, str(checkpoints_dir), use_cpu=use_cpu)
 
     # rows are written beside the checkpoints while training and copied beside the adapter only
     # once it is saved, so the adapter directory holds nothing but a finished run's files
@@ -407,12 +304,12 @@ def _run_training(
         encoding="utf-8",
     )
     shutil.copyfile(live_metrics_path, adapter_dir / run_metrics.METRICS_FILENAME)
-    summary = run_metrics.write_summary(
+    return run_metrics.write_summary(
         adapter_dir / "metrics.json",
         {
             **asdict(identity),
             "adapter_dir": str(adapter_dir),
-            "remote_adapter_dir": remote_adapter_dir,
+            **(extra_summary or {}),
             "target_modules_regex": lora_regex,
             "config": train_config.config_to_dict(config),
             "train_metrics": train_result.metrics,
@@ -421,62 +318,13 @@ def _run_training(
             "val_token_stats": sft_utils.summarize_token_lengths(val_examples),
         },
     )
-    publish_adapter(volume, mount_path, config.run.name, run_id)
-    return summary
-
-
-@app.function(
-    image=image,
-    gpu="A100-80GB",
-    timeout=60 * 60 * 4,
-    volumes={VOLUME_MOUNT_PATH: volume},
-)
-def train_a100_80gb(
-    train_rows: list[dict[str, Any]],
-    val_rows: list[dict[str, Any]],
-    config_dict: dict[str, Any],
-    run_id: str,
-) -> dict[str, Any]:
-    # a redelivered input can reach a container that mounted the volume before the first delivery committed
-    volume.reload()
-    return _run_training(
-        train_rows=train_rows,
-        val_rows=val_rows,
-        config_dict=config_dict,
-        run_id=run_id,
-    )
-
-
-@app.function(
-    image=image,
-    gpu="H100",
-    timeout=60 * 60 * 4,
-    volumes={VOLUME_MOUNT_PATH: volume},
-)
-def train_h100(
-    train_rows: list[dict[str, Any]],
-    val_rows: list[dict[str, Any]],
-    config_dict: dict[str, Any],
-    run_id: str,
-) -> dict[str, Any]:
-    # a redelivered input can reach a container that mounted the volume before the first delivery committed
-    volume.reload()
-    return _run_training(
-        train_rows=train_rows,
-        val_rows=val_rows,
-        config_dict=config_dict,
-        run_id=run_id,
-    )
 
 
 @dataclass(frozen=True)
 class PreparedRun:
-    """One validated run: what the GPU function receives, and the summary a dry run prints."""
+    """One validated run: what training receives, and the summary a dry run prints."""
 
-    config: train_config.TrainConfig
-    identity: train_config.RunIdentity
-    train_rows: list[dict[str, Any]]
-    val_rows: list[dict[str, Any]]
+    inputs: RunInputs
     local_adapter_dir: Path
     summary: dict[str, Any]
 
@@ -500,15 +348,13 @@ def _check_completion_only_masking(
             raise AssertionError(f"{split_name}[{row['id']}]: EOS token missing from labels")
 
 
-def prepare_run(config_path: Path, *, gpu: str, tokenizer_id: str | None = None) -> PreparedRun:
-    """Load one run config and check all a live run needs, so a bad run fails before GPU dispatch.
+def prepare_run(config_path: Path, *, tokenizer_id: str | None = None) -> PreparedRun:
+    """Load one run config and check all a live run needs, so a bad run fails before any GPU work.
 
     The config is validated before any dataset is read. `tokenizer_id` names a locally cached
     tokenizer for real boundary and length checks; without it a whitespace stand-in is used.
     """
     config = train_config.load_train_config(config_path)
-    if gpu not in SUPPORTED_GPUS:
-        raise ValueError(f"Unsupported gpu {gpu!r}; expected one of {SUPPORTED_GPUS}")
 
     if tokenizer_id is None:
         encode_fn = sft_utils.default_whitespace_encode
@@ -530,9 +376,9 @@ def prepare_run(config_path: Path, *, gpu: str, tokenizer_id: str | None = None)
         train_rows,
         val_rows,
         encode_fn,
+        data=config.data,
         eos_token_id=eos_token_id,
         bos_token_id=bos_token_id,
-        max_seq_len=config.data.max_seq_len,
     )
     for split_name, rows, examples in (
         ("train", train_rows, train_examples),
@@ -548,19 +394,15 @@ def prepare_run(config_path: Path, *, gpu: str, tokenizer_id: str | None = None)
         )
 
     # construct the real TrainingArguments so a keyword the pinned Transformers rejects fails here, not on the GPU
+    # - on the CPU: Transformers refuses bf16 where it finds no GPU, and this check also runs on machines without one
     with tempfile.TemporaryDirectory() as scratch_dir:
-        build_training_arguments(config, scratch_dir)
+        build_training_arguments(config, scratch_dir, use_cpu=True)
 
     identity = train_config.identify_run(config, train_rows, val_rows)
-    local_adapter_dir = train_config.project_path(config.run.output_dir) / "peft"
+    local_adapter_dir = train_config.project_path(config.run.output_dir) / LOCAL_ADAPTER_SUBDIR
     summary = {
         "mode": "dry-run",
-        "app_name": APP_NAME,
-        "volume_name": VOLUME_NAME,
         **asdict(identity),
-        "gpu": gpu,
-        "adapter_output_path": f"{VOLUME_MOUNT_PATH}/{execution_adapter_dir(config.run.name, identity.run_id)}",
-        "adapter_pointer_path": f"{VOLUME_MOUNT_PATH}/{latest_pointer_path(config.run.name)}",
         "local_adapter_dir": str(local_adapter_dir),
         "target_modules_regex": gemma3_text_lora_regex(config.lora.target_modules),
         "config": train_config.config_to_dict(config),
@@ -571,10 +413,7 @@ def prepare_run(config_path: Path, *, gpu: str, tokenizer_id: str | None = None)
         "val_token_stats": sft_utils.summarize_token_lengths(val_examples),
     }
     return PreparedRun(
-        config=config,
-        identity=identity,
-        train_rows=train_rows,
-        val_rows=val_rows,
+        inputs=RunInputs(config=config, identity=identity, train_rows=train_rows, val_rows=val_rows),
         local_adapter_dir=local_adapter_dir,
         summary=summary,
     )
@@ -616,7 +455,7 @@ def _exchange_paths(first_path: Path, second_path: Path) -> None:
 def _exchange_directories(first_dir: Path, second_dir: Path) -> None:
     """Swap two directories in one rename system call, so neither path is ever absent or half-moved.
 
-    This is the one step that publishes a downloaded adapter over an existing directory.
+    This is the one step that publishes a staged adapter over an existing directory.
     """
     _exchange_paths(first_dir, second_dir)
 
@@ -638,48 +477,45 @@ def _restore_other_entries(previous_dir: Path, published_dir: Path, adapter_file
             os.rename(entry, published_entry)
 
 
-def download_adapter_from_volume(
-    vol: Any,
-    remote_adapter_dir: str,
+def publish_local_adapter(
     local_dir: Path,
+    write_adapter_files: Callable[[Path], None],
     filenames: tuple[str, ...] = ADAPTER_ARTIFACT_FILES,
 ) -> list[str]:
-    """Download one committed adapter directory and publish it at local_dir in a single step.
+    """Stage one adapter beside local_dir and publish it there in a single step.
 
-    `remote_adapter_dir` is the volume-relative directory a training run returned. No run writes
-    there after its commit, so the separate read_file requests cannot see two runs' files. The
-    resolved config and the metrics rows travel with the adapter weights.
+    `write_adapter_files` fills the empty staging directory with `filenames`: a direct run copies
+    them from its run directory, and the Modal runner downloads them.
 
     An existing local_dir is exchanged with the staged copy in one system call: it is never
     absent and never holds a mix of two adapters. Whatever else lived in it (a converted mlx/
     adapter) is copied into the staged copy first, then moved over from the previous directory,
-    so a conversion written while the download ran is kept. A failure up to the exchange leaves
-    local_dir exactly as it was; if an entry cannot be moved over afterwards, the previous
-    directory stays beside local_dir with every entry that was not moved.
+    so a conversion written while the adapter was staged is kept. A failure up to the exchange
+    leaves local_dir exactly as it was; if an entry cannot be moved over afterwards, the previous
+    directory stays in a holder beside local_dir with every entry that was not moved.
+
+    The staged copy sits in a holder only this user can enter, and takes the mode of the directory
+    it replaces before the exchange: a private local_dir stays private, and the copies of its other
+    entries are never easier to reach than the originals. A new local_dir gets the mode the process
+    umask gives any new directory.
 
     The copy, the exchange and the moves run under the directory's lock, which the MLX conversion
-    also holds: neither starts while the other is under way.
-
-    Runs on the unmounted local client, so it only uses read_file: Volume.reload()
-    is container-only, and the remote function's commit already made the files visible.
+    and a local adapter load also hold: none starts while another is under way.
     """
-    if re.fullmatch(rf"{_PATH_SEGMENT}(?:/{_PATH_SEGMENT})*", remote_adapter_dir) is None:
-        raise ValueError(
-            f"remote adapter dir must be a relative volume path of plain names, got {remote_adapter_dir!r}"
-        )
-    # resolved, so the staging sibling shares the target's filesystem and "." has a name
+    # resolved, so the holder shares the target's filesystem and "." has a name
     target_dir = local_dir.resolve()
-    stage_dir = target_dir.with_name(f".{target_dir.name}.download-{uuid.uuid4().hex}")
-    stage_dir.mkdir(parents=True)
+    target_dir.parent.mkdir(parents=True, exist_ok=True)
+    # mkdtemp creates the holder with mode 0700
+    holder_dir = Path(tempfile.mkdtemp(prefix=f".{target_dir.name}.staged-", dir=target_dir.parent))
+    stage_dir = holder_dir / target_dir.name
     restoring_other_entries = False
     try:
-        for filename in filenames:
-            with (stage_dir / filename).open("wb") as handle:
-                for chunk in vol.read_file(f"{remote_adapter_dir}/{filename}"):
-                    handle.write(chunk)
+        stage_dir.mkdir()
+        write_adapter_files(stage_dir)
         with adapter_lock.exclusive(target_dir):
             if target_dir.is_dir():
                 _copy_other_entries(target_dir, stage_dir, filenames)
+                stage_dir.chmod(stat.S_IMODE(target_dir.stat().st_mode))
                 _exchange_directories(stage_dir, target_dir)
                 # stage_dir is the previous directory from here on
                 restoring_other_entries = True
@@ -688,86 +524,93 @@ def download_adapter_from_volume(
             else:
                 os.rename(stage_dir, target_dir)
     finally:
-        # the unpublished download or the previous adapter, never entries that were not moved over
+        # the unpublished staged adapter or the previous adapter, never entries that were not moved over
         if not restoring_other_entries:
-            shutil.rmtree(stage_dir, ignore_errors=True)
+            shutil.rmtree(holder_dir, ignore_errors=True)
     return [str(local_dir / filename) for filename in filenames]
 
 
-def download_run_adapter(
-    vol: Any,
-    result: Mapping[str, Any],
-    identity: train_config.RunIdentity,
-    local_dir: Path,
-) -> list[str]:
-    """Download the adapter of the execution just dispatched, from the directory its result names.
+def local_run_dir(inputs: RunInputs) -> Path:
+    """The directory one direct run alone writes: <output_dir>/runs/<run_id>."""
+    return train_config.project_path(inputs.config.run.output_dir) / LOCAL_RUNS_SUBDIR / inputs.identity.run_id
 
-    The result must name the dispatched run id and that execution's own adapter directory, so
-    the download can never come from another run's files or a path outside runs/.
+
+def publish_run_adapter(run_adapter_dir: Path, local_dir: Path) -> list[str]:
+    """Publish the adapter a finished direct run saved in its own directory at local_dir."""
+
+    def copy_saved_adapter(stage_dir: Path) -> None:
+        for filename in ADAPTER_ARTIFACT_FILES:
+            shutil.copyfile(run_adapter_dir / filename, stage_dir / filename)
+
+    return publish_local_adapter(local_dir, copy_saved_adapter)
+
+
+def run_local_training(prepared: PreparedRun, *, cpu_model: CpuModel | None = None) -> dict[str, Any]:
+    """Train a prepared run on this machine and publish its adapter at <output_dir>/peft.
+
+    The checkpoints, the live metrics rows and the saved adapter stay in the run's own directory.
+    The adapter there is copied to <output_dir>/peft only when the run has finished, so a failed
+    or interrupted run leaves the last published adapter as it was. `cpu_model` is passed to
+    `run_training`.
     """
-    expected_dir = execution_adapter_dir(identity.run_name, identity.run_id)
-    if result.get("run_id") != identity.run_id or result.get("remote_adapter_dir") != expected_dir:
-        raise RuntimeError(
-            f"training returned run id {result.get('run_id')!r} with adapter dir "
-            f"{result.get('remote_adapter_dir')!r}, expected {identity.run_id!r} with {expected_dir!r}"
-        )
-    return download_adapter_from_volume(vol, expected_dir, local_dir)
-
-
-@app.local_entrypoint()
-def modal_main(
-    config: str,
-    dry_run: bool = False,
-    gpu: str = DEFAULT_GPU,
-    tokenizer_id: str = "",
-) -> None:
-    # preparing the run validates the config, dataset and TrainingArguments, so a live run fails here before dispatch
-    prepared = prepare_run(Path(config), gpu=gpu, tokenizer_id=tokenizer_id or None)
-    if dry_run:
-        print(json.dumps(prepared.summary, indent=2))
-        return
-
-    remote_fn = train_a100_80gb if gpu == "A100-80GB" else train_h100
-    metrics = remote_fn.remote(
-        train_rows=prepared.train_rows,
-        val_rows=prepared.val_rows,
-        config_dict=train_config.config_to_dict(prepared.config),
-        run_id=prepared.identity.run_id,
+    run_dir = local_run_dir(prepared.inputs)
+    adapter_dir = run_dir / RUN_ADAPTER_SUBDIR
+    summary = run_training(
+        prepared.inputs,
+        checkpoints_dir=run_dir / RUN_CHECKPOINTS_SUBDIR,
+        adapter_dir=adapter_dir,
+        cpu_model=cpu_model,
     )
-    downloaded = download_run_adapter(volume, metrics, prepared.identity, prepared.local_adapter_dir)
-    metrics["local_adapter_dir"] = str(prepared.local_adapter_dir)
-    metrics["downloaded_files"] = downloaded
-    print(json.dumps(metrics, indent=2))
+    return {
+        **summary,
+        "local_adapter_dir": str(prepared.local_adapter_dir),
+        "published_files": publish_run_adapter(adapter_dir, prepared.local_adapter_dir),
+    }
 
 
-def cli_main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Gemma-3-12B-pt completion-only LoRA SFT runner (local --dry-run)."
-    )
+def add_run_arguments(parser: argparse.ArgumentParser) -> None:
+    """The arguments every training command takes."""
     parser.add_argument(
         "--config",
         type=Path,
         required=True,
-        help="Run config TOML: the single source of the model, data paths, seed and hyperparameters.",
+        help="Run config TOML: the single source of the model, data, seed and hyperparameters.",
     )
-    parser.add_argument("--gpu", choices=SUPPORTED_GPUS, default=DEFAULT_GPU)
     parser.add_argument(
         "--tokenizer-id",
         type=str,
         default=None,
         help="Locally cached tokenizer for real boundary and length checks (default: whitespace stand-in).",
     )
-    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Check the config, the dataset and the training arguments, then stop.",
+    )
+
+
+def cli_main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Gemma-3-12B-pt completion-only LoRA SFT on this machine's CUDA GPU."
+    )
+    add_run_arguments(parser)
     args = parser.parse_args(argv)
 
-    if not args.dry_run:
-        parser.error("Use `modal run train/modal_train_gemma12b.py --config ...` for live GPU training.")
-
     try:
-        prepared = prepare_run(args.config, gpu=args.gpu, tokenizer_id=args.tokenizer_id)
+        if not args.dry_run:
+            # a machine that cannot train learns so before its dataset is read
+            sft_utils.ensure_cuda_gpu_available()
+        prepared = prepare_run(args.config, tokenizer_id=args.tokenizer_id)
     except train_config.ConfigError as exc:
         parser.error(str(exc))
-    print(json.dumps(prepared.summary, indent=2))
+    except sft_utils.GpuUnavailableError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    if args.dry_run:
+        print(json.dumps({**prepared.summary, "local_run_dir": str(local_run_dir(prepared.inputs))}, indent=2))
+        return 0
+
+    print(json.dumps(run_local_training(prepared), indent=2))
     return 0
 
 

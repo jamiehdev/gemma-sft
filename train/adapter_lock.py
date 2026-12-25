@@ -1,4 +1,4 @@
-"""Advisory lock on one local adapter directory, for the download that replaces it and the MLX conversion inside it."""
+"""Advisory lock on one local adapter directory, for what replaces it, converts it to MLX or loads it."""
 
 from __future__ import annotations
 
@@ -22,8 +22,9 @@ _held = _HeldByThread()
 def exclusive(adapter_dir: Path) -> Iterator[None]:
     """Hold the lock of a local adapter directory, waiting while another process or thread holds it.
 
-    A download exchanges the whole directory for a new one; a conversion reads the adapter in it
-    and writes mlx/ inside it. Each holds this lock, so neither runs in the middle of the other.
+    A training run or a download exchanges the whole directory for a new one; a conversion reads
+    the adapter in it and writes mlx/ inside it; a load reads its config, then its weights. Each
+    holds this lock, so none runs in the middle of another.
 
     The lock is flock on the directory that contains adapter_dir: that directory stays the same
     file while adapter_dir is exchanged, and locking it leaves no lock file behind. A thread that

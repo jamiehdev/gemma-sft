@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import zlib
 from collections.abc import Callable
@@ -9,9 +10,6 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-MAX_PRE_CUTOFF_DATE = date(2021, 12, 31)
-DEFAULT_MIN_WORDS = 180
-DEFAULT_MAX_WORDS = 275
 IGNORE_INDEX = -100
 REQUIRED_FIELDS = ("id", "prompt_text", "completion_text", "date", "word_count")
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -20,6 +18,8 @@ COMPLETION_STOP_DELIMITERS = ("\n---\n", "\n---")
 # mirrors scripts/common.py:build_zero_shot_prompt (the train image does not ship scripts/)
 ZERO_SHOT_PROMPT_RE = re.compile(r"\ANotes:\n(?P<notes>.+)\n\nPost:\n\Z", re.DOTALL)
 RUN_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+# names the directory of hf-xet's own cache; without it, that is HF_HOME/xet
+HF_XET_CACHE_ENV = "HF_XET_CACHE"
 
 
 def count_words(text: str) -> int:
@@ -56,6 +56,37 @@ def validate_run_name(run_name: str) -> str:
     return run_name
 
 
+class GpuUnavailableError(RuntimeError):
+    """This machine cannot run the model on a GPU: PyTorch is missing or sees no CUDA device."""
+
+
+def ensure_cuda_gpu_available() -> None:
+    """Raise unless PyTorch is installed and sees a CUDA GPU; called before any model is downloaded."""
+    try:
+        import torch
+    except ImportError as exc:
+        raise GpuUnavailableError(
+            "PyTorch is not installed: install the train dependencies with `uv sync --group train`"
+        ) from exc
+    if not torch.cuda.is_available() or torch.cuda.device_count() < 1:
+        raise GpuUnavailableError(
+            "no CUDA GPU is available to PyTorch: this command needs an NVIDIA GPU with working CUDA drivers"
+        )
+
+
+def use_hf_cache(hf_cache_dir: str, *, xet_cache_dir: str) -> None:
+    """Keep what Hugging Face downloads in hf_cache_dir, and the cache of hf-xet in xet_cache_dir.
+
+    This is for a download cache on a Modal volume, and it runs before Transformers is imported.
+    hf-xet keeps its own cache in HF_HOME/xet unless HF_XET_CACHE names another place, and it
+    holds a log file open there for as long as the process lives. Modal refuses to reload a
+    volume while a file under its mount is open, so xet_cache_dir is a directory off the volume.
+    An HF_XET_CACHE that is set already, as the GPU image sets it, stays.
+    """
+    os.environ["HF_HOME"] = hf_cache_dir
+    os.environ.setdefault(HF_XET_CACHE_ENV, xet_cache_dir)
+
+
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     with path.open("r", encoding="utf-8") as handle:
@@ -86,9 +117,9 @@ def validate_split_rows(
     rows: list[dict[str, Any]],
     *,
     split_name: str,
-    max_date: date = MAX_PRE_CUTOFF_DATE,
-    min_words: int = DEFAULT_MIN_WORDS,
-    max_words: int = DEFAULT_MAX_WORDS,
+    max_date: date,
+    min_words: int,
+    max_words: int,
 ) -> list[str]:
     errors: list[str] = []
     if not rows:
@@ -188,9 +219,9 @@ def validate_dataset(
     train_rows: list[dict[str, Any]],
     val_rows: list[dict[str, Any]],
     *,
-    max_date: date = MAX_PRE_CUTOFF_DATE,
-    min_words: int = DEFAULT_MIN_WORDS,
-    max_words: int = DEFAULT_MAX_WORDS,
+    max_date: date,
+    min_words: int,
+    max_words: int,
 ) -> list[str]:
     errors = validate_split_rows(
         train_rows,

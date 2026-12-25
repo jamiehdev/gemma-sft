@@ -6,11 +6,12 @@ import hashlib
 import json
 import math
 import os
+import re
 import secrets
 import tomllib
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, get_type_hints
 
@@ -40,6 +41,9 @@ TEXT_PROJECTION_PARENTS = {
 #   floor (polynomial's lr_end of 1e-7 rejects a learning rate at or below it)
 # - several of those fail inside Trainer only after the GPU has loaded the model
 SUPPORTED_LR_SCHEDULERS = ("linear", "cosine", "constant_with_warmup")
+# the post limits every dataset was built to before [data] had keys for them
+# - `render_earlier_resolved_config` reads the configs saved then with these; no config that trains gets them
+EARLIER_DATA_LIMITS: Mapping[str, Any] = {"min_words": 180, "max_words": 275, "max_date": "2021-12-31"}
 
 
 class ConfigError(ValueError):
@@ -64,6 +68,11 @@ class DataConfig:
     train_path: str
     val_path: str
     max_seq_len: int
+    # every post in both splits has min_words to max_words words and a date no later than max_date
+    min_words: int
+    max_words: int
+    # YYYY-MM-DD
+    max_date: str
 
 
 @dataclass(frozen=True)
@@ -144,11 +153,28 @@ def _coerce_str_tuple(value: Any) -> tuple[str, ...]:
     return tuple(_coerce_str(item) for item in value)
 
 
+def _coerce_iso_date(value: Any) -> str:
+    # TOML has a date type, so `max_date = 2021-12-31` arrives as a date and the quoted form as a string
+    # - a timestamp arrives as a datetime, which is a date subclass and never a calendar day
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value.isoformat()
+    if not isinstance(value, str) or sft_utils.ISO_DATE_RE.fullmatch(value) is None:
+        raise ConfigError(f"must be a YYYY-MM-DD date, got {_describe(value)}")
+    try:
+        return date.fromisoformat(value).isoformat()
+    except ValueError as exc:
+        raise ConfigError(f"must be a real calendar date, got {value!r}") from exc
+
+
 _COERCERS: dict[Any, Callable[[Any], Any]] = {
     str: _coerce_str,
     int: _coerce_int,
     float: _coerce_float,
     tuple[str, ...]: _coerce_str_tuple,
+}
+# keys read by their own coercer, not the one for their annotation; keyed by (section, key)
+_KEY_COERCERS: dict[tuple[str, str], Callable[[Any], Any]] = {
+    ("data", "max_date"): _coerce_iso_date,
 }
 
 
@@ -199,6 +225,8 @@ _VALUE_PROBLEMS: dict[tuple[str, str], Callable[[Any], str | None]] = {
     ("data", "train_path"): _PLAIN_TEXT,
     ("data", "val_path"): _PLAIN_TEXT,
     ("data", "max_seq_len"): _POSITIVE,
+    ("data", "min_words"): _POSITIVE,
+    ("data", "max_words"): _POSITIVE,
     ("lora", "r"): _POSITIVE,
     ("lora", "alpha"): _POSITIVE,
     ("lora", "dropout"): _UNIT_FRACTION,
@@ -211,6 +239,18 @@ _VALUE_PROBLEMS: dict[tuple[str, str], Callable[[Any], str | None]] = {
     ("training", "weight_decay"): _NON_NEGATIVE,
     ("training", "lr_scheduler_type"): _SUPPORTED_LR_SCHEDULER,
     ("training", "logging_steps"): _POSITIVE,
+}
+
+
+def _word_range_problem(data: Mapping[str, Any]) -> str | None:
+    if data["min_words"] > data["max_words"]:
+        return f"data.min_words: must be <= data.max_words, got {data['min_words']} > {data['max_words']}"
+    return None
+
+
+# each returns the problem between the keys of a section whose values are all valid alone, or None
+_SECTION_PROBLEMS: dict[str, Callable[[Mapping[str, Any]], str | None]] = {
+    "data": _word_range_problem,
 }
 
 
@@ -238,8 +278,9 @@ def _validate_section(section_name: str, section_type: type, table: Any, errors:
     for key, key_type in key_types.items():
         if key not in table:
             continue
+        coerce = _KEY_COERCERS.get((section_name, key), _COERCERS[key_type])
         try:
-            value = _COERCERS[key_type](table[key])
+            value = coerce(table[key])
         except ConfigError as exc:
             errors.append(f"{section_name}.{key}: {exc}")
             continue
@@ -251,6 +292,11 @@ def _validate_section(section_name: str, section_type: type, table: Any, errors:
         values[key] = value
     if len(errors) > error_count:
         return None
+    check_section = _SECTION_PROBLEMS.get(section_name)
+    section_problem = check_section(values) if check_section is not None else None
+    if section_problem is not None:
+        errors.append(section_problem)
+        return None
     return section_type(**values)
 
 
@@ -258,7 +304,8 @@ def validate_train_config(raw: Mapping[str, Any], *, source: str = "train config
     """Build a TrainConfig from TOML-shaped data, rejecting anything the schema does not spell out.
 
     Unknown or missing sections and keys, wrong types, non-finite numbers and out-of-range
-    values are all reported together in one ConfigError. Paths are kept as given.
+    values are all reported together in one ConfigError. Paths are kept as given, and
+    `data.max_date` becomes its YYYY-MM-DD string.
     """
     section_types = get_type_hints(TrainConfig)
     errors = _name_errors("section", raw.keys(), section_types.keys(), lambda name: f"[{name}]")
@@ -345,10 +392,56 @@ def compute_data_hash(train_rows: list[dict[str, Any]], val_rows: list[dict[str,
 def make_run_id(run_name: str, config_hash: str, started_at: datetime) -> str:
     """Name one execution: reruns of the same config share the hashes but never the run id.
 
-    The random suffix keeps two launches of one config in the same second apart, so the run id
-    can key storage that only one execution writes.
+    The UTC start follows the run name in fixed-width digits down to the microsecond, so the
+    run ids of one run name sort as text in the order their runs were launched. The random
+    suffix keeps two launches of one config in the same microsecond apart, so the run id can
+    key storage that only one execution writes.
     """
-    return f"{run_name}-{started_at.astimezone(UTC):%Y%m%dT%H%M%SZ}-{config_hash[:8]}-{secrets.token_hex(4)}"
+    return f"{run_name}-{started_at.astimezone(UTC):%Y%m%dT%H%M%S%fZ}-{config_hash[:8]}-{secrets.token_hex(4)}"
+
+
+def _match_run_id(value: Any, run_name: str) -> re.Match[str] | None:
+    """Match a run id of run_name, whether its start has microseconds or, as the first run ids, none."""
+    if not isinstance(value, str):
+        return None
+    pattern = (
+        rf"{re.escape(run_name)}-(?P<second>[0-9]{{8}}T[0-9]{{6}})(?P<microsecond>[0-9]{{6}})?Z"
+        r"-(?P<suffix>[0-9a-f]{8}-[0-9a-f]{8})"
+    )
+    return re.fullmatch(pattern, value)
+
+
+def is_run_id(value: Any, run_name: str) -> bool:
+    """Whether value has the shape `make_run_id` gives a run of run_name.
+
+    Such a run id is one plain directory name, and it sorts among the run ids of its run name
+    by its launch time.
+    """
+    match = _match_run_id(value, run_name)
+    return match is not None and match["microsecond"] is not None
+
+
+def is_second_resolution_run_id(value: Any, run_name: str) -> bool:
+    """Whether value is a run id of run_name as the first run ids were minted, with the start to the second.
+
+    No run gets such a run id now. It is recognised so that the adapters saved under one can
+    still be found and loaded.
+    """
+    match = _match_run_id(value, run_name)
+    return match is not None and match["microsecond"] is None
+
+
+def run_id_launch_order(value: Any, run_name: str) -> tuple[str, str, str] | None:
+    """Sort key that puts the run ids of run_name in launch order, or None when value is not one.
+
+    It reads both shapes of run id. A start given to the second counts as the first microsecond
+    of that second, so it sorts after every start in the second before and before any later
+    microsecond of its own.
+    """
+    match = _match_run_id(value, run_name)
+    if match is None:
+        return None
+    return match["second"], match["microsecond"] or "000000", match["suffix"]
 
 
 def identify_run(
@@ -378,21 +471,50 @@ def _toml_value(value: Any) -> str:
     return repr(value)
 
 
-def dumps_toml(config: TrainConfig) -> str:
+def _dumps_sections(sections: Mapping[str, Mapping[str, Any]]) -> str:
     lines: list[str] = []
-    for section_name, section in config_to_dict(config).items():
+    for section_name, section in sections.items():
         lines.append(f"[{section_name}]")
         lines.extend(f"{key} = {_toml_value(value)}" for key, value in section.items())
         lines.append("")
     return "\n".join(lines)
 
 
-def render_resolved_config(config: TrainConfig, identity: RunIdentity) -> str:
-    """The resolved config saved beside the adapter; it loads through the same strict loader."""
+def dumps_toml(config: TrainConfig) -> str:
+    return _dumps_sections(config_to_dict(config))
+
+
+def _render_resolved_sections(sections: Mapping[str, Mapping[str, Any]], identity: RunIdentity) -> str:
     header = (
         f"# Resolved config of training run {identity.run_id}\n"
         f"# config_hash = {identity.config_hash}\n"
         f"# data_hash = {identity.data_hash}\n"
         "\n"
     )
-    return header + dumps_toml(config)
+    return header + _dumps_sections(sections)
+
+
+def render_resolved_config(config: TrainConfig, identity: RunIdentity) -> str:
+    """The resolved config saved beside the adapter; it loads through the same strict loader."""
+    return _render_resolved_sections(config_to_dict(config), identity)
+
+
+def render_earlier_resolved_config(saved_config: Mapping[str, Any], identity: RunIdentity) -> str:
+    """The resolved config a run saved before [data] had the post limits, from the config in its summary.
+
+    Raises ConfigError unless saved_config is a valid config once the limits of that time
+    (`EARLIER_DATA_LIMITS`) stand in for those it lacks; every key it has is validated as it
+    is. The rendering holds exactly the keys saved_config holds. This only reads what such a
+    run left, to load its adapter: a config that trains goes through `validate_train_config`
+    unchanged and must set the limits itself.
+    """
+    absent_limits: Mapping[str, Any] = {}
+    completed_config = saved_config
+    data = saved_config.get("data")
+    if isinstance(data, Mapping):
+        absent_limits = {key: limit for key, limit in EARLIER_DATA_LIMITS.items() if key not in data}
+        completed_config = {**saved_config, "data": {**data, **absent_limits}}
+    sections = config_to_dict(validate_train_config(completed_config, source="saved config"))
+    for key in absent_limits:
+        del sections["data"][key]
+    return _render_resolved_sections(sections, identity)

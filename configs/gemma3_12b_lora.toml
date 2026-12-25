@@ -16,6 +16,10 @@ base_model = "unsloth/gemma-3-12b-pt"
 train_path = "data/sft_train.jsonl"
 val_path = "data/sft_val.jsonl"
 max_seq_len = 2048
+# every post in both files must have min_words to max_words words and a date no later than max_date
+min_words = 180
+max_words = 275
+max_date = "2021-12-31"
 
 [lora]
 r = 16
