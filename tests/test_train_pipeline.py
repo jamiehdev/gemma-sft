@@ -2084,6 +2084,45 @@ def test_execution_with_a_run_id_to_the_microsecond_is_complete_only_with_the_po
     assert len(volume.commits) == 1
 
 
+@pytest.mark.parametrize(
+    "absent_keys",
+    [
+        ("eval_batch_size",),
+        # saved after [training] had `eval_batch_size`, and before it had `activation_checkpointing`
+        ("activation_checkpointing",),
+        # saved before it had either
+        ("eval_batch_size", "activation_checkpointing"),
+    ],
+)
+def test_execution_saved_before_a_training_key_is_complete_with_the_key_in_neither_saved_config(
+    tmp_path: Path, train_app: ModuleType, modal_infer: ModuleType, absent_keys: tuple[str, ...]
+) -> None:
+    mount_path = tmp_path / "vol"
+    volume = _CommittingVolume(mount_path)
+    older = _Delivery(RUN_1_ID)
+    _finish_execution(train_app, volume, older.config, older.identity)
+    newer = _Delivery(RUN_1_RERUN_ID)
+    _finish_execution(train_app, volume, newer.config, newer.identity)
+    newer_adapter_dir = train_app.execution_adapter_dir("run-1", RUN_1_RERUN_ID)
+    resolved_config_path = mount_path / newer_adapter_dir / "resolved_config.toml"
+    summary_path = mount_path / newer_adapter_dir / "metrics.json"
+
+    # the resolved config has no such lines, and the summary says the run was configured with the keys
+    resolved_lines = resolved_config_path.read_text(encoding="utf-8").splitlines(keepends=True)
+    key_prefixes = tuple(f"{key} = " for key in absent_keys)
+    kept_lines = [line for line in resolved_lines if not line.startswith(key_prefixes)]
+    assert len(resolved_lines) - len(kept_lines) == len(absent_keys)
+    resolved_config_path.write_text("".join(kept_lines), encoding="utf-8")
+    assert _inference_adapter_dir(modal_infer, mount_path) == RUN_1_ADAPTER_DIR
+
+    # neither file has the keys, as a run from before them saved both
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    for key in absent_keys:
+        del summary["config"]["training"][key]
+    summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    assert _inference_adapter_dir(modal_infer, mount_path) == newer_adapter_dir
+
+
 @pytest.mark.parametrize("changed", ["config", "data"])
 def test_training_input_refuses_the_run_id_of_an_execution_with_another_config_or_dataset(
     tmp_path: Path, train_app: ModuleType, monkeypatch: pytest.MonkeyPatch, changed: str
@@ -2200,6 +2239,20 @@ def test_gpu_image_and_modal_extra_install_the_same_locked_transformers_release(
     }
 
 
+def test_gpu_image_sets_the_cuda_allocator_on_top_of_the_locked_install(train_app: ModuleType) -> None:
+    # PyTorch reads the variable when CUDA starts, so it is in the image, not set by the function
+    assert train_app.IMAGE_ENV["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
+
+    tree = ast.parse((PROJECT_ROOT / "train" / "modal_app.py").read_text(encoding="utf-8"))
+    (env_call,) = [
+        call for call in ast.walk(tree) if isinstance(call, ast.Call) and getattr(call.func, "attr", "") == "env"
+    ]
+    (image_env,) = env_call.args
+    assert ast.unparse(image_env) == "IMAGE_ENV"
+    # a changed variable rebuilds the layers after it: the install is the layer below, and stays cached
+    assert env_call.func.value.func.attr == "uv_sync"
+
+
 def test_build_training_arguments_constructs_with_installed_transformers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2227,7 +2280,6 @@ def test_build_training_arguments_constructs_with_installed_transformers(
     assert args.learning_rate == 1e-5
     assert args.num_train_epochs == 3
     assert args.per_device_train_batch_size == 2
-    assert args.per_device_eval_batch_size == 2
     assert args.gradient_accumulation_steps == 4
     assert args.weight_decay == 0.2
     assert args.lr_scheduler_type == "linear"
@@ -2245,6 +2297,42 @@ def test_build_training_arguments_constructs_with_installed_transformers(
     # nothing else differs but the memory pinning Transformers itself turns off on the CPU
     differing = {key for key, value in cpu_args.to_dict().items() if value != args.to_dict()[key]}
     assert differing == {"bf16", "use_cpu", "dataloader_pin_memory"}
+
+
+@pytest.mark.parametrize(("batch_size", "eval_batch_size"), [(8, 1), (1, 4)])
+def test_training_arguments_evaluate_in_batches_of_eval_batch_size_whatever_the_training_batch_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, batch_size: int, eval_batch_size: int
+) -> None:
+    pytest.importorskip("transformers")
+    monkeypatch.setattr("transformers.training_args.is_torch_bf16_gpu_available", lambda: True)
+    default_config = train_config.load_train_config(DEFAULT_CONFIG_PATH)
+    training = replace(default_config.training, batch_size=batch_size, eval_batch_size=eval_batch_size)
+
+    args = sft.build_training_arguments(replace(default_config, training=training), str(tmp_path))
+
+    assert args.per_device_train_batch_size == batch_size
+    assert args.per_device_eval_batch_size == eval_batch_size
+
+
+@pytest.mark.parametrize(
+    ("activation_checkpointing", "checkpointing_kwargs"),
+    [(True, {"use_reentrant": False}), (False, None)],
+)
+def test_training_arguments_checkpoint_activations_only_when_the_config_says_so(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    activation_checkpointing: bool,
+    checkpointing_kwargs: dict[str, Any] | None,
+) -> None:
+    pytest.importorskip("transformers")
+    monkeypatch.setattr("transformers.training_args.is_torch_bf16_gpu_available", lambda: True)
+    default_config = train_config.load_train_config(DEFAULT_CONFIG_PATH)
+    training = replace(default_config.training, activation_checkpointing=activation_checkpointing)
+
+    args = sft.build_training_arguments(replace(default_config, training=training), str(tmp_path))
+
+    assert args.activation_checkpointing is activation_checkpointing
+    assert args.activation_checkpointing_kwargs == checkpointing_kwargs
 
 
 @pytest.mark.parametrize(
@@ -2684,7 +2772,9 @@ def test_cpu_training_of_a_tiny_gemma3_publishes_an_adapter_that_peft_loads(
     prepared = sft.prepare_run(_write_run_config(tmp_path, config))
     rows = [*prepared.inputs.train_rows, *prepared.inputs.val_rows]
     cpu_model = _tiny_gemma3(rows)
-    forward = cpu_model.model.forward
+    # the model under lm_head: a training step calls it itself, and an evaluation step through the full forward
+    model_under_lm_head = cpu_model.model.model
+    forward = model_under_lm_head.forward
     model_batches: list[dict[str, list[list[int]]]] = []
 
     @functools.wraps(forward)
@@ -2692,7 +2782,7 @@ def test_cpu_training_of_a_tiny_gemma3_publishes_an_adapter_that_peft_loads(
         model_batches.append({"input_ids": batch["input_ids"].tolist(), "labels": batch["labels"].tolist()})
         return forward(*args, **batch)
 
-    monkeypatch.setattr(cpu_model.model, "forward", recording_forward)
+    monkeypatch.setattr(model_under_lm_head, "forward", recording_forward)
 
     summary = sft.run_local_training(prepared, cpu_model=cpu_model)
 
@@ -2750,3 +2840,284 @@ def test_cpu_training_of_a_tiny_gemma3_publishes_an_adapter_that_peft_loads(
     assert adapted_logits.shape == (1, inputs["input_ids"].shape[1], len(base.tokenizer))
     assert torch.isfinite(adapted_logits).all()
     assert not torch.equal(adapted_logits, base_logits)
+
+
+def test_training_without_activation_checkpointing_builds_no_key_value_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    pytest.importorskip("peft")
+    pytest.importorskip("accelerate")
+    config = _one_row_dataset_config(tmp_path)
+    # checkpointing turns the cache off by itself while training, so only a run without it shows the setting
+    config = replace(config, training=replace(config.training, epochs=1, activation_checkpointing=False))
+    prepared = sft.prepare_run(_write_run_config(tmp_path, config))
+    cpu_model = _tiny_gemma3([*prepared.inputs.train_rows, *prepared.inputs.val_rows])
+    text_config = cpu_model.model.config.text_config
+    # Gemma 3's language model reads its own config, which asks for a cache
+    assert text_config.use_cache is True
+    # the model under lm_head: a training step calls it itself, and an evaluation step through the full forward
+    model_under_lm_head = cpu_model.model.model
+    forward = model_under_lm_head.forward
+    key_value_caches: list[Any] = []
+
+    @functools.wraps(forward)
+    def recording_forward(*args: Any, **batch: Any) -> Any:
+        output = forward(*args, **batch)
+        key_value_caches.append(output.cache)
+        return output
+
+    monkeypatch.setattr(model_under_lm_head, "forward", recording_forward)
+
+    sft.run_local_training(prepared, cpu_model=cpu_model)
+
+    # one training step and one evaluation while training, then the evaluation of the saved adapter
+    assert key_value_caches == [None, None, None]
+    assert text_config.use_cache is False
+
+
+def test_disable_input_dtype_casting_under_bf16_autocast_changes_no_loss_or_lora_gradient(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    peft = pytest.importorskip("peft")
+
+    from peft.helpers import disable_input_dtype_casting
+    from peft.tuners.tuners_utils import BaseTunerLayer
+
+    config = _one_row_dataset_config(tmp_path)
+    prepared = sft.prepare_run(_write_run_config(tmp_path, config))
+    [row] = prepared.inputs.train_rows
+    tiny = _tiny_gemma3([row])
+    # a GPU run's dtypes: PEFT keeps the adapter of a bf16 base in float32
+    model = peft.get_peft_model(
+        tiny.model.to(torch.bfloat16),
+        peft.LoraConfig(
+            r=config.lora.r,
+            lora_alpha=config.lora.alpha,
+            lora_dropout=0.0,
+            target_modules=sft.gemma3_text_lora_regex(config.lora.target_modules),
+            # PEFT starts lora_B at zero, which zeroes the adapter's output and every lora_A gradient
+            init_lora_weights=False,
+        ),
+    )
+    lora_layers = [module for module in model.modules() if isinstance(module, BaseTunerLayer)]
+    lora_weights = {name: weight for name, weight in model.named_parameters() if weight.requires_grad}
+    assert lora_layers
+    assert {weight.dtype for weight in lora_weights.values()} == {torch.float32}
+    batch = tiny.tokenizer(f"{row['prompt_text']} {row['completion_text']}", return_tensors="pt")
+
+    def loss_and_lora_gradients() -> tuple[Any, dict[str, Any]]:
+        model.zero_grad()
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            loss = model(**batch, labels=batch["input_ids"]).loss
+        loss.backward()
+        return loss.detach(), {name: weight.grad.clone() for name, weight in lora_weights.items()}
+
+    cast_loss, cast_gradients = loss_and_lora_gradients()
+    with disable_input_dtype_casting(model):
+        assert not any(layer.cast_input_dtype_enabled for layer in lora_layers)
+        uncast_loss, uncast_gradients = loss_and_lora_gradients()
+
+    # bf16 to float32 and back loses nothing, so the loss and each gradient are the same to the bit
+    assert torch.isfinite(uncast_loss)
+    assert torch.equal(uncast_loss, cast_loss)
+    for name, cast_gradient in cast_gradients.items():
+        assert cast_gradient.any(), name
+        assert uncast_gradients[name].dtype == torch.float32
+        assert torch.equal(uncast_gradients[name], cast_gradient), name
+    assert {weight.dtype for weight in lora_weights.values()} == {torch.float32}
+
+    # only autocast makes the uncast input fit the float32 weights, and a forward that fails restores the casting
+    with pytest.raises(RuntimeError, match="dtype"), disable_input_dtype_casting(model):
+        model(**batch)
+    assert all(layer.cast_input_dtype_enabled for layer in lora_layers)
+
+
+@pytest.mark.parametrize("bf16", [True, False])
+def test_training_applies_disable_input_dtype_casting_only_under_bf16_autocast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bf16: bool
+) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    pytest.importorskip("peft")
+    pytest.importorskip("accelerate")
+
+    from peft.tuners.tuners_utils import BaseTunerLayer
+    from safetensors.torch import load_file
+
+    config = _one_row_dataset_config(tmp_path)
+    config = replace(config, training=replace(config.training, epochs=1))
+    prepared = sft.prepare_run(_write_run_config(tmp_path, config))
+    cpu_model = _tiny_gemma3([*prepared.inputs.train_rows, *prepared.inputs.val_rows])
+    if bf16:
+        # a GPU run without the GPU: a bf16 base, and the bf16 autocast that Accelerate also runs on the CPU
+        cpu_model.model.to(torch.bfloat16)
+        build_training_arguments = sft.build_training_arguments
+
+        def build_bf16_training_arguments(*args: Any, **kwargs: Any) -> Any:
+            return replace(build_training_arguments(*args, **kwargs), bf16=True)
+
+        monkeypatch.setattr(sft, "build_training_arguments", build_bf16_training_arguments)
+
+    def lora_input_casting() -> set[bool]:
+        return {
+            module.cast_input_dtype_enabled
+            for module in cpu_model.model.modules()
+            if isinstance(module, BaseTunerLayer)
+        }
+
+    # the model under lm_head: a training step calls it itself, and an evaluation step through the full forward
+    model_under_lm_head = cpu_model.model.model
+    forward = model_under_lm_head.forward
+    casting_in_forwards: list[set[bool]] = []
+
+    @functools.wraps(forward)
+    def recording_forward(*args: Any, **batch: Any) -> Any:
+        casting_in_forwards.append(lora_input_casting())
+        return forward(*args, **batch)
+
+    monkeypatch.setattr(model_under_lm_head, "forward", recording_forward)
+
+    summary = sft.run_local_training(prepared, cpu_model=cpu_model)
+
+    # one training step and one evaluation while training, then the evaluation of the saved adapter
+    assert casting_in_forwards == [{not bf16}] * 3
+    assert lora_input_casting() == {True}
+    assert math.isfinite(summary["eval_metrics"]["eval_loss"])
+    # the adapter is trained and saved in float32 whatever the base's dtype
+    lora_weights = [weight for weight in cpu_model.model.parameters() if weight.requires_grad]
+    assert {weight.dtype for weight in lora_weights} == {torch.float32}
+    saved_weights = load_file(tmp_path / "adapters" / "smoke-dry" / "peft" / "adapter_model.safetensors")
+    assert {weight.dtype for weight in saved_weights.values()} == {torch.float32}
+
+
+def _completion_only_trainer_and_batch(tmp_path: Path, *, bf16: bool) -> tuple[Any, dict[str, Any]]:
+    """The Trainer of a run on a tiny LoRA Gemma 3, and one padded batch of a short and a long example.
+
+    The model is prepared as the training loop prepares it. With `bf16` it has a GPU run's dtypes:
+    a bf16 base under float32 LoRA weights, and bf16 autocast around its forward.
+    """
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    peft = pytest.importorskip("peft")
+    pytest.importorskip("accelerate")
+
+    config = _one_row_dataset_config(tmp_path)
+    prepared = sft.prepare_run(_write_run_config(tmp_path, config))
+    tiny = _tiny_gemma3([*prepared.inputs.train_rows, *prepared.inputs.val_rows])
+    if bf16:
+        tiny.model.to(torch.bfloat16)
+    model = peft.get_peft_model(
+        tiny.model,
+        peft.LoraConfig(
+            r=config.lora.r,
+            lora_alpha=config.lora.alpha,
+            lora_dropout=0.0,
+            target_modules=sft.gemma3_text_lora_regex(config.lora.target_modules),
+            # PEFT starts lora_B at zero, which zeroes the adapter's output and every lora_A gradient
+            init_lora_weights=False,
+        ),
+    )
+    train_examples, val_examples = sft.build_dataset_examples(
+        prepared.inputs.train_rows,
+        prepared.inputs.val_rows,
+        lambda text: tiny.tokenizer.encode(text, add_special_tokens=False),
+        data=config.data,
+        eos_token_id=tiny.tokenizer.eos_token_id,
+        bos_token_id=tiny.tokenizer.bos_token_id,
+    )
+    batch = sft._collate_completion_only([*train_examples, *val_examples], tiny.tokenizer.pad_token_id)
+    training_args = transformers.TrainingArguments(
+        output_dir=str(tmp_path / "checkpoints"), use_cpu=True, bf16=bf16, report_to="none"
+    )
+    trainer = sft.completion_only_trainer_class()(model=model, args=training_args)
+    trainer.accelerator.prepare_model(model)
+    return trainer, batch
+
+
+@pytest.mark.parametrize("accumulated_batches", [None, 2])
+@pytest.mark.parametrize("bf16", [False, True])
+def test_masked_lm_head_loss_projects_only_completion_positions_and_is_the_stock_loss(
+    tmp_path: Path, bf16: bool, accumulated_batches: int | None
+) -> None:
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+
+    from peft.helpers import disable_input_dtype_casting
+
+    trainer, batch = _completion_only_trainer_and_batch(tmp_path, bf16=bf16)
+    model = trainer.model
+    lora_weights = {name: weight for name, weight in model.named_parameters() if weight.requires_grad}
+    batch_size, sequence_length = batch["labels"].shape
+    completion_positions = int((batch["labels"][:, 1:] != sft_utils.IGNORE_INDEX).sum())
+    # the Trainer counts the completion tokens of every batch an optimizer step accumulates
+    num_items_in_batch = None
+    if accumulated_batches is not None:
+        num_items_in_batch = torch.tensor(accumulated_batches * completion_positions)
+    lm_head = model.get_base_model().lm_head
+    lm_head_shapes: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+
+    def record_shapes(module: Any, positional: tuple[Any, ...], logits: Any) -> None:
+        [hidden_states] = positional
+        lm_head_shapes.append((tuple(hidden_states.shape), tuple(logits.shape)))
+
+    lm_head.register_forward_hook(record_shapes)
+
+    def loss_and_lora_gradients(compute_loss: Callable[..., Any]) -> tuple[Any, dict[str, Any]]:
+        model.zero_grad()
+        loss = compute_loss(model, dict(batch), num_items_in_batch=num_items_in_batch)
+        loss.backward()
+        return loss.detach(), {name: weight.grad.clone() for name, weight in lora_weights.items()}
+
+    # a bf16 run trains with the LoRA input cast off, which only autocast makes fit the float32 LoRA weights
+    with disable_input_dtype_casting(model, active=bf16):
+        stock_loss, stock_gradients = loss_and_lora_gradients(
+            functools.partial(transformers.Trainer.compute_loss, trainer)
+        )
+        masked_loss, masked_gradients = loss_and_lora_gradients(trainer.compute_loss)
+
+    # the stock loss projects every position, and the masked one neither a prompt nor a padding position
+    assert 0 < completion_positions < batch_size * sequence_length
+    assert lm_head_shapes == [
+        ((batch_size, sequence_length, lm_head.in_features), (batch_size, sequence_length, lm_head.out_features)),
+        ((completion_positions, lm_head.in_features), (completion_positions, lm_head.out_features)),
+    ]
+    assert masked_loss.dtype == torch.float32
+    # the same sums in another order: float32 rounding is all that may differ
+    torch.testing.assert_close(masked_loss, stock_loss, rtol=1e-5, atol=0)
+    for name, stock_gradient in stock_gradients.items():
+        assert stock_gradient.any(), name
+        assert masked_gradients[name].dtype == torch.float32
+        torch.testing.assert_close(masked_gradients[name], stock_gradient, rtol=1e-5, atol=1e-7, msg=name)
+
+
+def test_masked_lm_head_loss_leaves_evaluation_and_a_batch_without_labels_to_the_stock_loss(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+
+    trainer, batch = _completion_only_trainer_and_batch(tmp_path, bf16=False)
+    model = trainer.model
+    stock_compute_loss = functools.partial(transformers.Trainer.compute_loss, trainer)
+    batch_size, sequence_length = batch["labels"].shape
+
+    # an evaluation step takes the logits of every position with the loss
+    with torch.no_grad():
+        loss, outputs = trainer.compute_loss(model, dict(batch), return_outputs=True)
+        stock_loss, stock_outputs = stock_compute_loss(model, dict(batch), return_outputs=True)
+    assert outputs.logits.shape == (batch_size, sequence_length, len(model.get_base_model().lm_head.weight))
+    assert torch.equal(outputs.logits, stock_outputs.logits)
+    assert torch.equal(loss, stock_loss)
+
+    # a batch without one completion token adds nothing to the step its neighbours' tokens are counted in
+    unlabelled = {**batch, "labels": torch.full_like(batch["labels"], sft_utils.IGNORE_INDEX)}
+    tokens_of_other_batches = torch.tensor(7)
+    model.zero_grad()
+    loss = trainer.compute_loss(model, dict(unlabelled), num_items_in_batch=tokens_of_other_batches)
+    loss.backward()
+    assert torch.equal(loss, stock_compute_loss(model, dict(unlabelled), num_items_in_batch=tokens_of_other_batches))
+    assert loss.item() == 0.0
+    assert not any(weight.grad.any() for weight in model.parameters() if weight.requires_grad)
+    # and alone it has no mean, as in the stock loss
+    assert torch.isnan(trainer.compute_loss(model, dict(unlabelled)))
+    assert torch.isnan(stock_compute_loss(model, dict(unlabelled)))

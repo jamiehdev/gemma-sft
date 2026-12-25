@@ -31,9 +31,15 @@ target_modules = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj"
 [training]
 epochs = 2
 learning_rate = 2e-4
-# per device, for training and evaluation
-batch_size = 1
-grad_accum = 8
+# per device; batch_size * grad_accum examples make one optimizer step
+# these fit an 80 GB GPU; a smaller one (28-40 GB) or a longer max_seq_len can set batch_size = 1, grad_accum = 8
+# and activation_checkpointing = true, which is still 8 examples a step
+batch_size = 4
+grad_accum = 2
+# per device; one row a batch keeps eval_loss the mean of the rows' losses: a larger batch weights its rows by length
+eval_batch_size = 1
+# true recomputes each layer's activations in the backward pass: less memory, slower steps, the same gradients
+activation_checkpointing = false
 # fraction of total optimizer steps
 warmup_ratio = 0.05
 weight_decay = 0.01

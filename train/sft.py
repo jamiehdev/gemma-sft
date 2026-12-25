@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import errno
 import json
@@ -88,6 +89,8 @@ def build_training_arguments(config: train_config.TrainConfig, output_dir: str, 
     from transformers import TrainingArguments
 
     training = config.training
+    # the checkpointed blocks are recomputed without re-entering autograd
+    activation_checkpointing_kwargs = {"use_reentrant": False} if training.activation_checkpointing else None
     return TrainingArguments(
         output_dir=output_dir,
         bf16=not use_cpu,
@@ -99,10 +102,10 @@ def build_training_arguments(config: train_config.TrainConfig, output_dir: str, 
         weight_decay=training.weight_decay,
         num_train_epochs=training.epochs,
         per_device_train_batch_size=training.batch_size,
-        per_device_eval_batch_size=training.batch_size,
+        per_device_eval_batch_size=training.eval_batch_size,
         gradient_accumulation_steps=training.grad_accum,
-        activation_checkpointing=True,
-        activation_checkpointing_kwargs={"use_reentrant": False},
+        activation_checkpointing=training.activation_checkpointing,
+        activation_checkpointing_kwargs=activation_checkpointing_kwargs,
         # every run has a validation split, so each epoch logs an eval loss
         eval_strategy="epoch",
         save_strategy="epoch",
@@ -119,6 +122,56 @@ def build_training_arguments(config: train_config.TrainConfig, output_dir: str, 
         remove_unused_columns=False,
         seed=config.run.seed,
     )
+
+
+def completion_only_trainer_class() -> type:
+    """The Trainer of a run: its training loss projects only the positions that predict a completion token.
+
+    The stock loss runs lm_head on every position of a batch and upcasts those logits to float32, though
+    the positions before a prompt or padding token have no label. The loss and its gradients are the same
+    when lm_head runs on the labelled positions alone, without the logits of the others.
+
+    An evaluation step asks for the model outputs too, and takes the stock loss.
+    """
+    import torch
+    from transformers import Trainer
+    from transformers.trainer_utils import unwrap_peft_model
+
+    class CompletionOnlyTrainer(Trainer):
+        def compute_loss(
+            self,
+            model: Any,
+            inputs: dict[str, Any],
+            return_outputs: bool = False,
+            num_items_in_batch: Any = None,
+        ) -> Any:
+            labels = inputs.get("labels")
+            causal_lm = unwrap_peft_model(self.accelerator.unwrap_model(model))
+            has_separate_lm_head = hasattr(causal_lm, "model") and hasattr(causal_lm, "lm_head")
+            if return_outputs or labels is None or not has_separate_lm_head:
+                return super().compute_loss(model, inputs, return_outputs, num_items_in_batch)
+            # the hidden state of a position predicts the token after it
+            shift_labels = labels[:, 1:]
+            active_mask = shift_labels != sft_utils.IGNORE_INDEX
+            active_labels = shift_labels[active_mask]
+            if active_labels.numel() == 0:
+                return super().compute_loss(model, inputs, return_outputs, num_items_in_batch)
+            # Accelerate puts its bf16 autocast around the forward of the model the Trainer was given, and
+            # this goes past that forward: the LoRA layers and lm_head need the same autocast here
+            with self.accelerator.autocast():
+                hidden_states = causal_lm.model(**inputs, return_dict=True).last_hidden_state
+                active_hidden = hidden_states[:, :-1, :][active_mask.to(hidden_states.device)]
+                active_logits = causal_lm.lm_head(active_hidden).float()
+            active_labels = active_labels.to(active_logits.device)
+            # as the stock loss: the mean of this batch, or its share of the tokens the optimizer step accumulates
+            if num_items_in_batch is None:
+                return torch.nn.functional.cross_entropy(active_logits, active_labels)
+            loss = torch.nn.functional.cross_entropy(active_logits, active_labels, reduction="sum")
+            if torch.is_tensor(num_items_in_batch):
+                num_items_in_batch = num_items_in_batch.to(loss.device)
+            return loss / num_items_in_batch
+
+    return CompletionOnlyTrainer
 
 
 def build_dataset_examples(
@@ -197,10 +250,10 @@ def run_training(
 
     import torch
     from peft import LoraConfig, get_peft_model
+    from peft.helpers import disable_input_dtype_casting
     from transformers import (
         AutoTokenizer,
         Gemma3ForConditionalGeneration,
-        Trainer,
         set_seed,
     )
 
@@ -244,7 +297,13 @@ def run_training(
     else:
         model = cpu_model.model
     model.config.use_cache = False
-    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    # Gemma 3's language model reads use_cache from its own text config, where it defaults to True:
+    # left on, every forward without activation checkpointing builds a key/value cache nothing reads
+    text_config = getattr(model.config, "text_config", None)
+    if text_config is not None:
+        text_config.use_cache = False
+    if config.training.activation_checkpointing:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
     lora_regex = gemma3_text_lora_regex(config.lora.target_modules)
     lora_config = LoraConfig(
@@ -275,7 +334,8 @@ def run_training(
     metrics_writer = run_metrics.MetricsJsonlWriter(live_metrics_path)
     metrics_callback = run_metrics.make_metrics_callback(metrics_writer, identity)
 
-    trainer = Trainer(
+    trainer_class = completion_only_trainer_class()
+    trainer = trainer_class(
         model=model,
         args=training_args,
         train_dataset=_ListDataset(train_examples),
@@ -283,11 +343,16 @@ def run_training(
         data_collator=lambda batch: _collate_completion_only(batch, tokenizer.pad_token_id),
         callbacks=[metrics_callback],
     )
-    train_result = trainer.train()
-    # the callback has recorded every step and epoch; the last pass scores the restored best
-    # adapter (the one saved below) and goes into the summary row, not a second eval row
-    trainer.remove_callback(metrics_callback)
-    eval_metrics = trainer.evaluate()
+    # PEFT casts each LoRA layer's bf16 input to its float32 weights, and bf16 autocast then runs the
+    # layer in bf16 anyway: skipping the cast drops a copy per layer and changes no value, and the
+    # weights and the optimizer state stay float32; without autocast the cast is what aligns the dtypes
+    lora_input_casting = disable_input_dtype_casting(model) if training_args.bf16 else contextlib.nullcontext()
+    with lora_input_casting:
+        train_result = trainer.train()
+        # the callback has recorded every step and epoch; the last pass scores the restored best
+        # adapter (the one saved below) and goes into the summary row, not a second eval row
+        trainer.remove_callback(metrics_callback)
+        eval_metrics = trainer.evaluate()
     metrics_writer.write(
         run_metrics.build_metric_row(
             identity,

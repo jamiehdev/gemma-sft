@@ -4,6 +4,7 @@ import copy
 import math
 import re
 import tomllib
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,8 @@ def _raw_config() -> dict[str, Any]:
             "learning_rate": 1e-5,
             "batch_size": 2,
             "grad_accum": 4,
+            "eval_batch_size": 1,
+            "activation_checkpointing": False,
             "warmup_ratio": 0.0,
             "weight_decay": 0.0,
             "lr_scheduler_type": "linear",
@@ -98,6 +101,10 @@ def test_config_paths_have_one_canonical_form_per_location(
         (lambda raw: raw["lora"].update(rank=4), "unknown key(s): lora.rank"),
         (lambda raw: raw.pop("lora"), "missing required section(s): [lora]"),
         (lambda raw: raw["training"].pop("epochs"), "missing required key(s): training.epochs"),
+        (
+            lambda raw: raw["training"].pop("activation_checkpointing"),
+            "missing required key(s): training.activation_checkpointing",
+        ),
         (lambda raw: raw["run"].pop("seed"), "missing required key(s): run.seed"),
         (lambda raw: raw["model"].pop("base_model"), "missing required key(s): model.base_model"),
         (lambda raw: raw["data"].pop("min_words"), "missing required key(s): data.min_words"),
@@ -178,6 +185,11 @@ def test_config_rejects_unknown_and_missing_sections_and_keys(mutate: Any, named
         ("training", "learning_rate", 10**400),
         ("training", "batch_size", 0),
         ("training", "grad_accum", 0),
+        ("training", "eval_batch_size", 0),
+        ("training", "eval_batch_size", 1.5),
+        ("training", "activation_checkpointing", 1),
+        ("training", "activation_checkpointing", 0),
+        ("training", "activation_checkpointing", "false"),
         ("training", "warmup_ratio", -0.01),
         ("training", "warmup_ratio", 1.0),
         ("training", "weight_decay", -0.01),
@@ -210,6 +222,27 @@ def test_word_limits_may_be_equal_and_are_compared_only_when_each_is_valid() -> 
         train_config.validate_train_config(raw)
     assert "data.max_words: must be > 0, got 0" in str(excinfo.value)
     assert "data.min_words" not in str(excinfo.value)
+
+
+def test_default_run_config_with_its_smaller_gpu_settings_is_the_same_run_in_smaller_batches(tmp_path: Path) -> None:
+    default_config = train_config.load_train_config(DEFAULT_CONFIG_PATH)
+    smaller_gpu_text = DEFAULT_CONFIG_PATH.read_text(encoding="utf-8")
+    # the settings the default config's own comment gives for a smaller GPU
+    for setting_line in ("batch_size = 1", "grad_accum = 8", "activation_checkpointing = true"):
+        key = setting_line.partition(" = ")[0]
+        smaller_gpu_text, replaced_lines = re.subn(rf"(?m)^{key} = .*$", setting_line, smaller_gpu_text)
+        assert replaced_lines == 1
+    config_path = tmp_path / "smaller_gpu.toml"
+    config_path.write_text(smaller_gpu_text, encoding="utf-8")
+
+    config = train_config.load_train_config(config_path)
+
+    assert config == replace(
+        default_config,
+        training=replace(default_config.training, batch_size=1, grad_accum=8, activation_checkpointing=True),
+    )
+    default_examples_per_step = default_config.training.batch_size * default_config.training.grad_accum
+    assert config.training.batch_size * config.training.grad_accum == default_examples_per_step
 
 
 @pytest.mark.parametrize("max_date_line", ['max_date = "2020-02-29"', "max_date = 2020-02-29"])
@@ -398,6 +431,27 @@ def test_resolved_config_round_trips_through_tomllib_and_the_strict_loader(tmp_p
     reloaded = train_config.load_train_config(resolved_path)
     assert reloaded == config
     assert train_config.compute_config_hash(reloaded) == identity.config_hash
+
+
+@pytest.mark.parametrize(("activation_checkpointing", "saved_line"), [(True, "true"), (False, "false")])
+def test_activation_checkpointing_is_saved_as_a_toml_boolean_and_changes_the_config_hash(
+    tmp_path: Path, activation_checkpointing: bool, saved_line: str
+) -> None:
+    config = train_config.validate_train_config(
+        _raw_config_with("training", "activation_checkpointing", activation_checkpointing)
+    )
+    other = train_config.validate_train_config(
+        _raw_config_with("training", "activation_checkpointing", not activation_checkpointing)
+    )
+    config_path = tmp_path / "run.toml"
+    config_path.write_text(train_config.dumps_toml(config), encoding="utf-8")
+
+    assert f"activation_checkpointing = {saved_line}" in config_path.read_text(encoding="utf-8").splitlines()
+    reloaded = train_config.load_train_config(config_path)
+    assert reloaded.training.activation_checkpointing is activation_checkpointing
+    assert train_config.compute_config_hash(reloaded) == train_config.compute_config_hash(config)
+    # a run with checkpointing and one without are different runs
+    assert train_config.compute_config_hash(other) != train_config.compute_config_hash(config)
 
 
 def test_run_identity_is_derived_from_the_config_and_rows_in_hand() -> None:
@@ -620,6 +674,115 @@ def test_earlier_resolved_config_refuses_a_saved_config_that_is_invalid_in_any_o
     with pytest.raises(train_config.ConfigError):
         train_config.render_earlier_resolved_config(
             saved_config, _identity("unit-run-20260304T050607Z-abcdef01-0a1b2c3d")
+        )
+
+
+def _raw_config_without_eval_batch_size() -> dict[str, Any]:
+    raw = _raw_config()
+    del raw["training"]["eval_batch_size"]
+    return raw
+
+
+def test_saved_resolved_config_lacks_the_eval_batch_size_its_run_saved_none_of_and_no_config_that_trains_may() -> None:
+    saved_config = _raw_config_without_eval_batch_size()
+    identity = _identity("unit-run-20260304T050607123456Z-abcdef01-0a1b2c3d")
+
+    rendered = train_config.render_saved_resolved_config(saved_config, identity)
+
+    assert tomllib.loads(rendered) == saved_config
+    # but for the key, it is the file a run saves now
+    saved_now = train_config.render_resolved_config(train_config.validate_train_config(_raw_config()), identity)
+    assert train_config.render_saved_resolved_config(_raw_config(), identity) == saved_now
+    assert rendered.splitlines() == [line for line in saved_now.splitlines() if not line.startswith("eval_batch_size")]
+    # reading the saved config left it as it was, and the loader of a config that trains still refuses it
+    assert saved_config == _raw_config_without_eval_batch_size()
+    with pytest.raises(train_config.ConfigError, match=r"missing required key\(s\): training\.eval_batch_size"):
+        train_config.validate_train_config(saved_config)
+
+
+def _raw_config_without_training_keys(*keys: str) -> dict[str, Any]:
+    raw = _raw_config()
+    for key in keys:
+        del raw["training"][key]
+    return raw
+
+
+@pytest.mark.parametrize(
+    "absent_keys",
+    [
+        # saved after [training] had `eval_batch_size`, and before it had `activation_checkpointing`
+        ("activation_checkpointing",),
+        # saved before it had either
+        ("eval_batch_size", "activation_checkpointing"),
+    ],
+)
+def test_saved_resolved_config_lacks_the_activation_checkpointing_its_run_saved_none_of_and_no_config_that_trains_may(
+    absent_keys: tuple[str, ...],
+) -> None:
+    saved_config = _raw_config_without_training_keys(*absent_keys)
+    identity = _identity("unit-run-20260304T050607123456Z-abcdef01-0a1b2c3d")
+
+    rendered = train_config.render_saved_resolved_config(saved_config, identity)
+
+    assert tomllib.loads(rendered) == saved_config
+    # but for the keys, it is the file a run saves now
+    saved_now = train_config.render_resolved_config(train_config.validate_train_config(_raw_config()), identity)
+    assert rendered.splitlines() == [line for line in saved_now.splitlines() if not line.startswith(absent_keys)]
+    # reading the saved config left it as it was, and the loader of a config that trains still refuses it
+    assert saved_config == _raw_config_without_training_keys(*absent_keys)
+    with pytest.raises(
+        train_config.ConfigError, match=r"missing required key\(s\): .*training\.activation_checkpointing"
+    ):
+        train_config.validate_train_config(saved_config)
+
+
+def test_earlier_resolved_config_also_lacks_the_training_keys_its_run_saved_none_of() -> None:
+    saved_config = _raw_config_without_post_limits()
+    for key in ("eval_batch_size", "activation_checkpointing"):
+        del saved_config["training"][key]
+    identity = _identity("unit-run-20260304T050607Z-abcdef01-0a1b2c3d")
+
+    rendered = train_config.render_earlier_resolved_config(saved_config, identity)
+
+    assert tomllib.loads(rendered) == saved_config
+
+
+def _with_activation_checkpointing_that_is_no_boolean(raw: dict[str, Any]) -> None:
+    raw["training"]["activation_checkpointing"] = 1
+
+
+def _with_invalid_batch_size(raw: dict[str, Any]) -> None:
+    raw["training"]["batch_size"] = 0
+
+
+def _without_batch_size(raw: dict[str, Any]) -> None:
+    del raw["training"]["batch_size"]
+
+
+def _without_post_limits(raw: dict[str, Any]) -> None:
+    for key in train_config.EARLIER_DATA_LIMITS:
+        del raw["data"][key]
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        _with_invalid_batch_size,
+        _without_batch_size,
+        _without_post_limits,
+        _with_unknown_data_key,
+        _without_base_model,
+        _with_activation_checkpointing_that_is_no_boolean,
+    ],
+)
+def test_saved_resolved_config_refuses_a_saved_config_that_is_invalid_but_for_the_absent_eval_batch_size(
+    mutate: Any,
+) -> None:
+    saved_config = _raw_config_without_eval_batch_size()
+    mutate(saved_config)
+    with pytest.raises(train_config.ConfigError):
+        train_config.render_saved_resolved_config(
+            saved_config, _identity("unit-run-20260304T050607123456Z-abcdef01-0a1b2c3d")
         )
 
 

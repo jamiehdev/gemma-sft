@@ -41,6 +41,16 @@ RUNS_DIR = "runs"
 ADAPTERS_DIR = "adapters"
 EXECUTION_ADAPTER_SUBDIR = "adapter"
 XET_CACHE_PATH = "/tmp/hf_xet_cache"
+# - the Xet cache is set in the image, so it is off the volume whatever starts hf-xet first
+# - so is the Hugging Face cache: Transformers reads HF_HOME once, when it is first imported, and a
+#   container that imported it before `use_volume_hf_cache` would download the model to its own disk
+# - PyTorch reads the allocator setting when CUDA starts: expandable segments grow one reservation
+#   instead of adding fixed blocks, so batches of differing length fragment less GPU memory
+IMAGE_ENV = {
+    "HF_HOME": f"{VOLUME_MOUNT_PATH}/hf_cache",
+    sft_utils.HF_XET_CACHE_ENV: XET_CACHE_PATH,
+    "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+}
 # one directory name on the volume: no separator, no "." or "..", no hidden name
 _PATH_SEGMENT = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 _IDENTITY_FIELDS = tuple(field.name for field in fields(train_config.RunIdentity))
@@ -51,7 +61,7 @@ _IDENTITY_FIELDS = tuple(field.name for field in fields(train_config.RunIdentity
 #   time, and a relative path would resolve against the caller's working directory
 # - uv sync installs default groups (`dev`) besides the named one; --no-default-groups keeps the
 #   test and lint tools out of the image
-# - the Xet cache is set in the image, so it is off the volume whatever starts hf-xet first
+# - the environment is set after the install, so a changed variable leaves the installed layer cached
 image = (
     modal.Image.debian_slim(python_version="3.12")
     .uv_sync(
@@ -60,7 +70,7 @@ image = (
         frozen=True,
         extra_options="--no-default-groups",
     )
-    .env({sft_utils.HF_XET_CACHE_ENV: XET_CACHE_PATH})
+    .env(IMAGE_ENV)
     .add_local_python_source("train")
 )
 
@@ -155,8 +165,9 @@ def completed_execution_summary(
     refuses. All five adapter files must be there and not empty. metrics.json, which training
     writes last, must name this run name, run id and adapter directory. The files written before
     it must be the ones its run saved: the resolved config as rendered from its config and
-    hashes, and metrics rows that all carry its identity and end with the summary row. Nothing
-    is written here.
+    hashes, and metrics rows that all carry its identity and end with the summary row. A config
+    saved before [training] had `eval_batch_size` or `activation_checkpointing` is accepted
+    without the key. Nothing is written here.
 
     `earlier_format` applies the same test to one of the first executions instead: its run id
     has the start to the second, and its config has no post limits in [data]. Such a run id is
@@ -190,8 +201,7 @@ def completed_execution_summary(
         if earlier_format:
             saved_resolved_config = train_config.render_earlier_resolved_config(summary["config"], identity)
         else:
-            config = train_config.validate_train_config(summary["config"])
-            saved_resolved_config = train_config.render_resolved_config(config, identity)
+            saved_resolved_config = train_config.render_saved_resolved_config(summary["config"], identity)
     except train_config.ConfigError:
         return None
     # metric_rows has a last row: the file is not empty, and a blank line is not JSON
@@ -246,6 +256,11 @@ def commit_execution(vol: Any, mount_path: Path, run_name: str, run_id: str) -> 
     vol.commit()
 
 
+def use_volume_hf_cache() -> None:
+    """Keep Hugging Face downloads on the volume; this runs before Transformers or PEFT is imported."""
+    sft_utils.use_hf_cache(f"{VOLUME_MOUNT_PATH}/hf_cache", xet_cache_dir=XET_CACHE_PATH)
+
+
 def _run_training(
     *,
     train_rows: list[dict[str, Any]],
@@ -276,7 +291,7 @@ def _run_training(
             "finished, and its files stayed on the volume. They are not reused, rewritten or selected by "
             "inference; launch the run again to train under a new run id"
         ) from exc
-    sft_utils.use_hf_cache(f"{VOLUME_MOUNT_PATH}/hf_cache", xet_cache_dir=XET_CACHE_PATH)
+    use_volume_hf_cache()
     remote_adapter_dir = execution_adapter_dir(config.run.name, run_id)
     summary = sft.run_training(
         sft.RunInputs(config=config, identity=identity, train_rows=train_rows, val_rows=val_rows),

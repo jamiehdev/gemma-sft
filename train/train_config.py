@@ -87,8 +87,13 @@ class LoraConfig:
 class TrainingConfig:
     epochs: int
     learning_rate: float
+    # batch_size * grad_accum examples make one optimizer step
     batch_size: int
     grad_accum: int
+    # the Trainer averages each evaluation batch over its tokens and then the batches over their rows
+    eval_batch_size: int
+    # recompute each layer's activations in the backward pass instead of keeping them: less memory, slower steps
+    activation_checkpointing: bool
     # fraction of total optimizer steps
     warmup_ratio: float
     weight_decay: float
@@ -135,6 +140,13 @@ def _coerce_int(value: Any) -> int:
     return value
 
 
+def _coerce_bool(value: Any) -> bool:
+    # only TOML's true and false: 1 and "true" are not booleans
+    if not isinstance(value, bool):
+        raise ConfigError(f"must be true or false, got {_describe(value)}")
+    return value
+
+
 def _coerce_float(value: Any) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ConfigError(f"must be a number, got {_describe(value)}")
@@ -170,6 +182,7 @@ _COERCERS: dict[Any, Callable[[Any], Any]] = {
     str: _coerce_str,
     int: _coerce_int,
     float: _coerce_float,
+    bool: _coerce_bool,
     tuple[str, ...]: _coerce_str_tuple,
 }
 # keys read by their own coercer, not the one for their annotation; keyed by (section, key)
@@ -235,6 +248,7 @@ _VALUE_PROBLEMS: dict[tuple[str, str], Callable[[Any], str | None]] = {
     ("training", "learning_rate"): _POSITIVE,
     ("training", "batch_size"): _POSITIVE,
     ("training", "grad_accum"): _POSITIVE,
+    ("training", "eval_batch_size"): _POSITIVE,
     ("training", "warmup_ratio"): _UNIT_FRACTION,
     ("training", "weight_decay"): _NON_NEGATIVE,
     ("training", "lr_scheduler_type"): _SUPPORTED_LR_SCHEDULER,
@@ -462,6 +476,8 @@ def identify_run(
 
 
 def _toml_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
     if isinstance(value, str):
         # validated strings hold no control characters, so JSON escaping (quote, backslash) is valid TOML
         return json.dumps(value, ensure_ascii=False)
@@ -499,22 +515,57 @@ def render_resolved_config(config: TrainConfig, identity: RunIdentity) -> str:
     return _render_resolved_sections(config_to_dict(config), identity)
 
 
+def _earlier_training_keys(saved_config: Mapping[str, Any]) -> Mapping[str, Any]:
+    """What a run trained with before [training] had `eval_batch_size` and `activation_checkpointing`.
+
+    It evaluated in batches of its `batch_size`, and it checkpointed activations.
+    """
+    earlier: dict[str, Any] = {"activation_checkpointing": True}
+    training = saved_config.get("training")
+    if isinstance(training, Mapping) and "batch_size" in training:
+        earlier["eval_batch_size"] = training["batch_size"]
+    return earlier
+
+
+def _render_saved_config(
+    saved_config: Mapping[str, Any], identity: RunIdentity, stand_ins: Mapping[str, Mapping[str, Any]]
+) -> str:
+    """Render exactly the keys saved_config holds, validated with stand_ins for the keys its sections lack."""
+    completed_config = dict(saved_config)
+    absent_keys: list[tuple[str, str]] = []
+    for section_name, section_stand_ins in stand_ins.items():
+        section = saved_config.get(section_name)
+        if not isinstance(section, Mapping):
+            continue
+        absent = {key: value for key, value in section_stand_ins.items() if key not in section}
+        completed_config[section_name] = {**section, **absent}
+        absent_keys.extend((section_name, key) for key in absent)
+    sections = config_to_dict(validate_train_config(completed_config, source="saved config"))
+    for section_name, key in absent_keys:
+        del sections[section_name][key]
+    return _render_resolved_sections(sections, identity)
+
+
+def render_saved_resolved_config(saved_config: Mapping[str, Any], identity: RunIdentity) -> str:
+    """The resolved config a finished run saved, from the config in its summary.
+
+    A run that finished before [training] had `eval_batch_size` evaluated in batches of its
+    `batch_size`, and one that finished before it had `activation_checkpointing` checkpointed
+    activations. Those stand in for the keys saved_config lacks. Raises ConfigError unless
+    saved_config is a valid config then; every key it has is validated as it is. The rendering
+    holds exactly the keys saved_config holds. This only reads what a run left, to load its
+    adapter: a config that trains goes through `validate_train_config` unchanged and must set
+    the keys itself.
+    """
+    return _render_saved_config(saved_config, identity, {"training": _earlier_training_keys(saved_config)})
+
+
 def render_earlier_resolved_config(saved_config: Mapping[str, Any], identity: RunIdentity) -> str:
     """The resolved config a run saved before [data] had the post limits, from the config in its summary.
 
-    Raises ConfigError unless saved_config is a valid config once the limits of that time
-    (`EARLIER_DATA_LIMITS`) stand in for those it lacks; every key it has is validated as it
-    is. The rendering holds exactly the keys saved_config holds. This only reads what such a
-    run left, to load its adapter: a config that trains goes through `validate_train_config`
-    unchanged and must set the limits itself.
+    It is read as `render_saved_resolved_config` reads one, and the limits of that time
+    (`EARLIER_DATA_LIMITS`) also stand in for those it lacks. No config that trains may lack
+    them either.
     """
-    absent_limits: Mapping[str, Any] = {}
-    completed_config = saved_config
-    data = saved_config.get("data")
-    if isinstance(data, Mapping):
-        absent_limits = {key: limit for key, limit in EARLIER_DATA_LIMITS.items() if key not in data}
-        completed_config = {**saved_config, "data": {**data, **absent_limits}}
-    sections = config_to_dict(validate_train_config(completed_config, source="saved config"))
-    for key in absent_limits:
-        del sections["data"][key]
-    return _render_resolved_sections(sections, identity)
+    stand_ins = {"data": EARLIER_DATA_LIMITS, "training": _earlier_training_keys(saved_config)}
+    return _render_saved_config(saved_config, identity, stand_ins)

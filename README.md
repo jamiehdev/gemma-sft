@@ -20,7 +20,7 @@ uv run modal token new
 
 ## Train
 
-`configs/gemma3_12b_lora.toml` sets the model, data paths, data limits (`min_words`, `max_words`, `max_date`), seed and hyperparameters. It was written for 80 GB GPUs, and smaller ones are untested.
+`configs/gemma3_12b_lora.toml` sets the model, data paths, data limits (`min_words`, `max_words`, `max_date`), seed and hyperparameters. Its batch settings fit an 80 GB GPU. For a smaller one, set `batch_size = 1`, `grad_accum = 8` and `activation_checkpointing = true`, which is untested on those GPUs.
 
 Training reads `data/sft_train.jsonl` and `data/sft_val.jsonl`, with one example per line. `examples/` holds a sample of each, which only shows the format and won't train a useful model. This command overwrites files of the same name in `data/`:
 
